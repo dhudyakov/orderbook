@@ -1,0 +1,261 @@
+#pragma once
+
+
+#include <bit>
+#include <functional>
+#include <algorithm>
+#include <utility>
+#include <cstddef>
+#include "avx512_ops.hpp"
+#include "masked_array.hpp"
+#include "object_pool.hpp"
+#include "block_heap.hpp"
+#include "hash_map.hpp"
+
+template <FastSimdElem PriceT, ColumnElem LevelData>
+struct alignas(64) Bucket 
+{
+    [[no_unique_address]] MaskedArray<64, LevelData> levels{};
+    PriceT   bucket_id = 0;
+    uint32_t heap_pos  = 0;
+
+    explicit Bucket(PriceT bid = 0)  : bucket_id(bid) {}
+};
+
+
+template <FastSimdElem PriceT, ColumnElem LevelData, uint32_t MAX_BUCKETS>
+    requires ((MAX_BUCKETS & (MAX_BUCKETS - 1)) == 0 && MAX_BUCKETS <= (1U << 20))
+using BucketPool = ObjectPool<Bucket<PriceT, LevelData>, MAX_BUCKETS>;
+
+
+template <FastSimdElem PriceT, ColumnElem LevelData, uint32_t MAX_BUCKETS, typename Compare = std::less<>>
+    requires((MAX_BUCKETS & (MAX_BUCKETS - 1)) == 0 && MAX_BUCKETS <= (1U << 20))
+class SpillBook
+{
+public:
+    using PTr = RegTraits<PriceT>;
+    using DTr = RegTraits<LevelData>;
+    using Pool = BucketPool<PriceT, LevelData, MAX_BUCKETS>;
+
+    static constexpr uint32_t BATCH_LANES = std::min(PTr::LANES, DTr::LANES);
+
+private:
+    static constexpr uint32_t IDX_BITS = 20;
+    static constexpr uint64_t IDX_MASK = (1ULL << IDX_BITS) - 1;
+
+    static constexpr bool IS_MIN = Compare{}(PriceT{0}, PriceT{1});
+
+    static inline const MaskedArray<64, PriceT> SLOT_OFFSETS = []() 
+    {
+        MaskedArray<64, PriceT> arr{};
+        for (PriceT i = 0; i < 64; ++i)
+        {
+            arr.template column<0>().set(i, IS_MIN ? i : -i);
+        }
+        arr.active_mask = UINT64_MAX;
+        return arr;
+    }();
+
+    static constexpr PriceT bucket_base(PriceT bucket_id) 
+    {
+        PriceT base = bucket_id << 6;
+        if constexpr (IS_MIN)
+            return base;
+        else
+            return base+63;
+    }
+
+    static constexpr std::pair<PriceT,uint32_t> get_bucket(PriceT price)
+    {
+        PriceT bucket_id = price >> 6;
+        uint32_t slot = [&]()
+        {
+            PriceT base = bucket_base(bucket_id);
+            if constexpr (IS_MIN)
+                return price - base;
+            else
+                return base - price;
+        }();
+        return {bucket_id, slot};
+    }
+
+    using HashMap = SimdBucketHashMap<PriceT, uint32_t, MAX_BUCKETS * 2,
+        std::bit_cast<PriceT>(static_cast<RawKeyOf<PriceT>>(~0ULL)),
+        std::bit_cast<PriceT>(static_cast<RawKeyOf<PriceT>>(~1ULL)) >;
+
+    Pool &pool;
+    BlockHeap<uint64_t, MAX_BUCKETS, Compare> heap;
+    HashMap map;
+
+    static constexpr uint64_t pack(PriceT bucket_id, uint32_t idx) 
+    {
+        return (static_cast<uint64_t>(bucket_id) << IDX_BITS) | (idx & IDX_MASK);
+    }
+
+    static constexpr uint32_t unpack_idx(uint64_t entry) 
+    {
+        return static_cast<uint32_t>(entry & IDX_MASK);
+    }
+
+    auto on_move() 
+    {
+        return [this](uint64_t entry, uint16_t pos) 
+        {
+            pool[unpack_idx(entry)].heap_pos = pos;
+        };
+    }
+
+    static __m512i to_vidx32(__m512i vslots) 
+    {
+        if constexpr (sizeof(PriceT) == 8)
+        {
+            return _mm512_castsi256_si512(_mm512_cvtepi64_epi32(vslots));
+        }
+        else
+        {
+            return vslots;
+        }
+    }
+
+public:
+    explicit SpillBook(Pool &pool)  : pool(pool) {}
+
+    bool empty() const  { return heap.empty(); }
+
+    PriceT best_price() const 
+    {
+        uint32_t idx = unpack_idx(heap.peek());
+        return [&](uint32_t slot)
+        {
+            auto base = bucket_base(pool[idx].bucket_id);
+            if constexpr (IS_MIN)
+            {
+                return base + slot;
+            }
+            else
+            {
+                return base - slot;
+            }
+        }(std::countr_zero(pool[idx].levels.active_mask));
+    }
+
+    void add_level(PriceT price, auto &&data) 
+    {
+        auto [bucket_id, slot] = get_bucket(price);
+
+        uint32_t idx = map.insert(bucket_id, [&]() 
+        {
+            uint32_t i = pool.allocate(bucket_id);
+            heap.push(pack(bucket_id, i), on_move());
+            return i;
+        });
+
+        pool[idx].levels.set(slot, std::forward<decltype(data)>(data));
+    }
+
+    template <std::invocable<LevelData &> Fn>
+    void update_level(PriceT price, Fn &&fn) 
+    {
+        auto [bucket_id, slot] = get_bucket(price);
+
+        auto idx = map.find(bucket_id);
+        if (!idx || !pool[*idx].levels.contains(slot))
+            return;
+
+        pool[*idx].levels.template update_at<0>(slot, std::forward<Fn>(fn));
+    }
+    
+    template <std::invocable<LevelData &> Fn>
+    void insert_or_update_level(PriceT price, Fn &&fn)
+    {
+        auto [bucket_id, slot] = get_bucket(price);
+
+        uint32_t idx = map.insert(bucket_id, [&]() 
+        {
+            uint32_t i = pool.allocate(bucket_id);
+            heap.push(pack(bucket_id, i), on_move());
+            return i;
+        });
+        
+        auto &levels = pool[idx].levels;
+        if (!levels.contains(slot)) 
+        {
+            levels.set(slot, LevelData{});
+        }
+        levels.template update_at<0>(slot, std::forward<Fn>(fn));
+    }
+
+    void remove_level(PriceT price) 
+    {
+        auto [bucket_id, slot] = get_bucket(price);
+
+        auto idx = map.find(bucket_id);
+        if (!idx || !pool[*idx].levels.contains(slot))
+            return;
+
+        pool[*idx].levels.erase(slot);
+        if (pool[*idx].levels.is_empty())
+        {
+            heap.remove(pool[*idx].heap_pos, on_move());
+            map.erase(bucket_id);
+            pool.deallocate(*idx);
+        }
+    }
+
+    template <typename SrcArray>
+    [[gnu::noinline, gnu::cold]]
+    void push_front(PriceT price, SrcArray &src, uint32_t src_offset, uint32_t count) 
+    {
+        auto bucket_id = price >> 6;
+        uint32_t idx = map.insert(bucket_id, [&]() 
+        {
+            uint32_t i = pool.allocate(bucket_id);
+            heap.push(pack(bucket_id, i), on_move());
+            return i;
+        });
+
+        const auto *src_price_bytes = reinterpret_cast<const std::byte *>(src.template column<0>().regs) + src_offset * sizeof(PriceT);
+        auto pmask = _bzhi_u32(UINT32_MAX, count);
+        __m512i vprices = PTr::loadu(pmask, src_price_bytes);
+        __m512i vbase = PTr::set(bucket_base(bucket_id));
+        __m512i vslots = IS_MIN ? PTr::sub(vprices, vbase) : PTr::sub(vbase, vprices);
+        uint64_t slot_bits = PTr::slots_to_bitmask(vslots, pmask);
+
+        pool[idx].levels.template scatter_from<1, 0>(src, src_offset, count, to_vidx32(vslots), slot_bits);
+    }
+
+    // Gathers up to needed levels into dst[dst_offset ..] (col 0 = PriceT, col 1 = LevelData)
+    template <uint32_t DstCap>
+    [[gnu::noinline, gnu::cold]]
+    uint32_t pop_up_to(MaskedArray<DstCap, PriceT, LevelData> &dst, uint32_t dst_offset, uint32_t needed) 
+    {
+        if (heap.empty())
+            return 0;
+
+        needed = std::min<uint32_t>(needed, BATCH_LANES);
+
+        uint32_t idx = unpack_idx(heap.peek());
+        uint64_t take = pool[idx].levels.lowest_n_mask(needed);
+        [[assume(take != 0)]];
+        uint32_t cnt = std::popcount(take);
+        auto pmask = _bzhi_u32(UINT32_MAX, cnt);
+
+        pool[idx].levels.template gather_to<0, 1>(dst, dst_offset, take);
+        SLOT_OFFSETS.template gather_to<0, 0>(dst, dst_offset, take);
+
+        PriceT base_price = bucket_base(pool[idx].bucket_id);
+        auto *dst_price_bytes = reinterpret_cast<std::byte *>(dst.template column<0>().regs) + dst_offset * sizeof(PriceT);
+        __m512i voff = RegTraits<PriceT>::loadu(pmask, dst_price_bytes);
+        RegTraits<PriceT>::storeu(dst_price_bytes, pmask, PTr::add(voff, PTr::set(base_price)));
+
+        pool[idx].levels.erase_mask(take);
+        if (pool[idx].levels.is_empty())
+        {
+            heap.pop(on_move());
+            map.erase(pool[idx].bucket_id);
+            pool.deallocate(idx);
+        }
+
+        return cnt;
+    }
+};

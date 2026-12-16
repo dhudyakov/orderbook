@@ -1,0 +1,831 @@
+#pragma once
+
+#include <cassert>
+#include <map>
+#include <random>
+#include <set>
+#include <vector>
+#include <deque>
+#include <utility>
+#include <algorithm>
+#include "../level2_book_builder.hpp"
+#include "../level3_book_builder.hpp"
+
+template <typename PriceT, uint32_t TOP_CAPACITY = 8, uint32_t MAX_BUCKETS = 128>
+void test_level2_book_builder(const char *label)
+{
+    Level2BookBuilder<PriceT, TOP_CAPACITY, MAX_BUCKETS> builder;
+    using Level2Data = decltype(builder)::LevelData;
+
+    // 1. Empty & one-sided states
+    assert(builder.empty());
+    assert(builder.asks_empty());
+    assert(builder.bids_empty());
+    assert(!builder.has_two_sided_quote());
+    assert(!builder.is_crossed());
+
+    builder.on_bid_insert(PriceT{100}, 50, 2);
+    assert(!builder.empty());
+    assert(!builder.bids_empty());
+    assert(builder.asks_empty());
+    assert(!builder.has_two_sided_quote());
+    assert(!builder.is_crossed());
+    assert(builder.best_bid_price() == PriceT{100});
+    assert((builder.best_bid_data() == Level2Data{50, 2}));
+
+    builder.on_ask_insert(PriceT{105}, 80, 4);
+    assert(builder.has_two_sided_quote());
+    assert(!builder.is_crossed());
+    assert(builder.best_ask_price() == PriceT{105});
+    assert((builder.best_ask_data() == Level2Data{80, 4}));
+    assert(builder.spread() == PriceT{5});
+    assert(builder.mid_price() == 102.5);
+
+    // 2. Price-based upsert, update, and delta auto-removal
+    builder.on_bid_insert(PriceT{102}, 30, 1); // new best bid
+    builder.on_bid_update(PriceT{100}, 75, 3); // overwrite existing bid
+    assert(builder.best_bid_price() == PriceT{102});
+    assert(builder.spread() == PriceT{3});
+
+    builder.on_ask_update(PriceT{105}, 60, 3);
+    assert((builder.best_ask_data() == Level2Data{60, 3}));
+
+    // Partial fill via delta: reduces qty and order_count without deleting level
+    builder.on_bid_delta(PriceT{102}, -10, -1);
+    assert(builder.best_bid_price() == PriceT{102});
+    assert((builder.best_bid_data() == Level2Data{20, 0}));
+
+    // Full fill via delta: qty reaches 0 -> level automatically removed, best_bid falls back to 100
+    builder.on_bid_delta(PriceT{102}, -20, 0);
+    assert(builder.best_bid_price() == PriceT{100});
+    assert((builder.best_bid_data() == Level2Data{75, 3}));
+
+    // Ask delta exact depletion -> asks become empty
+    builder.on_ask_delta(PriceT{105}, -60, -3);
+    assert(builder.asks_empty());
+    assert(!builder.has_two_sided_quote());
+
+    // 3. Depth-indexed operations (0-based level_idx)
+    builder.on_ask_insert_at(0, PriceT{104}, 40, 2);
+    builder.on_ask_insert_at(1, PriceT{108}, 90, 5);
+    builder.on_ask_insert_at(1, PriceT{106}, 55, 3); // insert between 104 and 108
+    assert(builder.best_ask_price() == PriceT{104});
+
+    builder.on_ask_update_at(0, PriceT{104}, 25, 1);
+    assert((builder.best_ask_data() == Level2Data{25, 1}));
+
+    builder.on_ask_remove_at(0, PriceT{104});
+    assert(builder.best_ask_price() == PriceT{106});
+    assert((builder.best_ask_data() == Level2Data{55, 3}));
+
+    builder.on_bid_insert_at(0, PriceT{103}, 15, 1); // new best bid at index 0
+    assert(builder.best_bid_price() == PriceT{103});
+    builder.on_bid_update_at(0, PriceT{103}, 45, 2);
+    assert((builder.best_bid_data() == Level2Data{45, 2}));
+    builder.on_bid_remove_at(0, PriceT{103});
+    assert(builder.best_bid_price() == PriceT{100});
+
+    // 4. Crossed-book detection (best_bid >= best_ask)
+    assert(!builder.is_crossed());
+    builder.on_bid_insert(PriceT{106}, 10, 1); // locked book: bid == ask == 106
+    assert(builder.is_crossed());
+    assert(builder.spread() == PriceT{0});
+
+    builder.on_bid_insert(PriceT{107}, 12, 1); // crossed book: bid 107 > ask 106
+    assert(builder.is_crossed());
+
+    builder.on_bid_remove(PriceT{107});
+    builder.on_bid_remove(PriceT{106});
+    assert(!builder.is_crossed());
+
+    // Clean out remaining levels
+    builder.on_bid_remove(PriceT{100});
+    builder.on_ask_remove(PriceT{106});
+    builder.on_ask_remove(PriceT{108});
+    assert(builder.empty());
+
+    // 5. Randomized two-sided fuzz test with spills & refills against std::map oracle
+    std::map<PriceT, Level2Data, std::greater<>> ref_bids;
+    std::map<PriceT, Level2Data, std::less<>> ref_asks;
+    std::mt19937_64 rng(98765);
+
+    auto verify_top = [&]()
+    {
+        assert(builder.bids_empty() == ref_bids.empty());
+        assert(builder.asks_empty() == ref_asks.empty());
+        assert(builder.empty() == (ref_bids.empty() && ref_asks.empty()));
+
+        if (!ref_bids.empty())
+        {
+            assert(builder.best_bid_price() == ref_bids.begin()->first);
+            assert(builder.best_bid_data() == ref_bids.begin()->second);
+        }
+        if (!ref_asks.empty())
+        {
+            assert(builder.best_ask_price() == ref_asks.begin()->first);
+            assert(builder.best_ask_data() == ref_asks.begin()->second);
+        }
+        if (!ref_bids.empty() && !ref_asks.empty())
+        {
+            bool expected_crossed = ref_bids.begin()->first >= ref_asks.begin()->first;
+            assert(builder.is_crossed() == expected_crossed);
+            if (!expected_crossed)
+            {
+                assert(builder.spread() == ref_asks.begin()->first - ref_bids.begin()->first);
+            }
+        }
+    };
+
+    for (uint32_t step = 0; step < 3000; ++step)
+    {
+        bool is_bid = (rng() & 1ULL) != 0;
+        uint32_t op = rng() % 4;
+        PriceT price = is_bid ? static_cast<PriceT>(1000 + (rng() % 80))
+                              : static_cast<PriceT>(1050 + (rng() % 80));
+
+        if (is_bid)
+        {
+            auto it = ref_bids.find(price);
+            if (op == 0 && it == ref_bids.end())
+            {
+                uint32_t qty = 10 + (rng() % 90);
+                uint32_t cnt = 1 + (rng() % 5);
+                builder.on_bid_insert(price, qty, cnt);
+                ref_bids.emplace(price, Level2Data{qty, cnt});
+            }
+            else if (op == 1)
+            {
+                uint32_t qty = 10 + (rng() % 90);
+                uint32_t cnt = 1 + (rng() % 5);
+                if (ref_bids.contains(price))
+                    builder.on_bid_update(price, qty, cnt);
+                else
+                    builder.on_bid_insert(price, qty, cnt);
+                ref_bids[price] = Level2Data{qty, cnt};
+            }
+            else if (op == 2 && it != ref_bids.end())
+            {
+                int64_t d_qty = (rng() % 2 == 0) ? -int64_t(it->second.qty) : 15;
+                int32_t d_cnt = (d_qty < 0) ? -int32_t(it->second.order_count) : 1;
+                builder.on_bid_delta(price, d_qty, d_cnt);
+                if (int64_t(it->second.qty) + d_qty <= 0)
+                {
+                    ref_bids.erase(it);
+                }
+                else
+                {
+                    it->second.qty += d_qty;
+                    it->second.order_count += d_cnt;
+                }
+            }
+            else if (op == 3 && it != ref_bids.end())
+            {
+                builder.on_bid_remove(price);
+                ref_bids.erase(it);
+            }
+        }
+        else
+        {
+            auto it = ref_asks.find(price);
+            if (op == 0 && it == ref_asks.end())
+            {
+                uint32_t qty = 10 + (rng() % 90);
+                uint32_t cnt = 1 + (rng() % 5);
+                builder.on_ask_insert(price, qty, cnt);
+                ref_asks.emplace(price, Level2Data{qty, cnt});
+            }
+            else if (op == 1)
+            {
+                uint32_t qty = 10 + (rng() % 90);
+                uint32_t cnt = 1 + (rng() % 5);
+                if (ref_asks.contains(price))
+                    builder.on_ask_update(price, qty, cnt);
+                else
+                    builder.on_ask_insert(price, qty, cnt);
+                ref_asks[price] = Level2Data{qty, cnt};
+            }
+            else if (op == 2 && it != ref_asks.end())
+            {
+                int64_t d_qty = (rng() % 2 == 0) ? -int64_t(it->second.qty) : 15;
+                int32_t d_cnt = (d_qty < 0) ? -int32_t(it->second.order_count) : 1;
+                builder.on_ask_delta(price, d_qty, d_cnt);
+                if (int64_t(it->second.qty) + d_qty <= 0)
+                {
+                    ref_asks.erase(it);
+                }
+                else
+                {
+                    it->second.qty += d_qty;
+                    it->second.order_count += d_cnt;
+                }
+            }
+            else if (op == 3 && it != ref_asks.end())
+            {
+                builder.on_ask_remove(price);
+                ref_asks.erase(it);
+            }
+        }
+        verify_top();
+    }
+
+    std::println("[PASS] {}", label);
+}
+
+
+struct Level3Order
+{
+    uint64_t order_id = 0;
+    uint32_t qty = 0;
+
+    constexpr bool operator==(const Level3Order &) const noexcept = default;
+};
+static_assert(ColumnElem<Level3Order>);
+
+template <
+    typename PriceT,
+    uint32_t TOP_CAPACITY = 16,
+    uint32_t MAX_BUCKETS = 128,
+    uint32_t MAX_CHUNKS = 1024,
+    uint32_t CHUNK_CAP = 4>
+void test_level3_book_builder(const char *label)
+{
+    using Builder = Level3BookBuilder<
+        PriceT,
+        uint64_t,
+        uint32_t,
+        void,
+        4096,
+        UINT64_MAX,
+        UINT64_MAX - 1,
+        TOP_CAPACITY,
+        MAX_BUCKETS,
+        MAX_CHUNKS,
+        CHUNK_CAP>;
+
+    Builder builder;
+
+    assert(builder.empty());
+    assert(builder.bids_empty());
+    assert(builder.asks_empty());
+
+    auto collect_orders = [&](const Level3Queue &q)
+    {
+        std::vector<Level3Order> out;
+        builder.for_each_order(q, [&](uint64_t id, uint32_t qty) 
+        { 
+            out.push_back(Level3Order{id, qty}); 
+        });
+        return out;
+    };
+
+    // 1. Multi-chunk FIFO order queue at a single price level (CHUNK_CAP = 4 -> 10 orders = 3 chunks)
+    for (uint64_t id = 1; id <= 10; ++id)
+    {
+        builder.on_bid_add(id, PriceT{100}, uint32_t(id * 10));
+    }
+    assert(!builder.bids_empty());
+    assert(builder.best_bid_price() == PriceT{100});
+
+    {
+        auto q = builder.best_bid_queue();
+        assert(q.head != q.tail); // spanned multiple chunks
+        auto orders = collect_orders(q);
+        assert(orders.size() == 10);
+        for (uint64_t id = 1; id <= 10; ++id)
+        {
+            assert((orders[id - 1] == Level3Order{id, uint32_t(id * 10)}));
+        }
+    }
+
+    // 2. In-place modify preserves FIFO order across chunks
+    builder.on_modify(5, [](uint32_t &qty) { qty = 25; });
+    {
+        auto orders = collect_orders(builder.best_bid_queue());
+        assert(orders.size() == 10);
+        assert((orders[4] == Level3Order{5, 25}));
+    }
+
+    // 3. Cancel entire middle chunk (orders 5, 6, 7, 8) -> unlinks interior chunk cleanly
+    builder.on_bid_cancel(5, PriceT{100});
+    builder.on_bid_cancel(6, PriceT{100});
+    builder.on_bid_cancel(7, PriceT{100});
+    builder.on_bid_cancel(8, PriceT{100});
+    {
+        auto orders = collect_orders(builder.best_bid_queue());
+        std::vector<Level3Order> expected = {{1, 10}, {2, 20}, {3, 30}, {4, 40}, {9, 90}, {10, 100}};
+        assert(orders == expected);
+    }
+
+    // 4. Replace order 2 to new best bid 102, then replace order 1 to back of 100
+    builder.on_bid_replace(2, PriceT{100}, PriceT{102}, 200u);
+    assert(builder.best_bid_price() == PriceT{102});
+    assert((collect_orders(builder.best_bid_queue()) == std::vector<Level3Order>{{2, 200}}));
+
+    builder.on_bid_replace(1, PriceT{100}, PriceT{100}, 15u);
+    builder.on_bid_cancel(2, PriceT{102}); // empties 102 -> best bid reverts to 100
+    assert(builder.best_bid_price() == PriceT{100});
+    {
+        auto orders = collect_orders(builder.best_bid_queue());
+        std::vector<Level3Order> expected = {
+            {3, 30}, {4, 40}, {9, 90}, {10, 100}, {1, 15}};
+        assert(orders == expected);
+    }
+
+    // Cancel remaining bid orders -> bids become empty
+    for (uint64_t id : {3ULL, 4ULL, 9ULL, 10ULL, 1ULL})
+    {
+        builder.on_bid_cancel(id, PriceT{100});
+    }
+    assert(builder.bids_empty());
+
+    // 5. Ask add, modify, replace, and cancel
+    builder.on_ask_add(101, PriceT{105}, 50u);
+    builder.on_ask_add(102, PriceT{104}, 40u);
+    assert(builder.best_ask_price() == PriceT{104});
+    builder.on_modify(102, [](uint32_t &qty) { qty = 35; });
+    assert((collect_orders(builder.best_ask_queue()) == std::vector<Level3Order>{{102, 35}}));
+    builder.on_ask_replace(102, PriceT{104}, PriceT{105}, 60u);
+    assert(builder.best_ask_price() == PriceT{105});
+    assert((collect_orders(builder.best_ask_queue()) == std::vector<Level3Order>{{101, 50}, {102, 60}}));
+    builder.on_ask_cancel(101, PriceT{105});
+    builder.on_ask_cancel(102, PriceT{105});
+    assert(builder.empty());
+
+    // 6. Randomized fuzz test forcing chunk splits, unlinks, and Book spill/refill transitions
+    struct OracleOrder
+    {
+        PriceT price;
+        uint32_t qty;
+        bool is_bid;
+    };
+
+    std::unordered_map<uint64_t, OracleOrder> oracle_orders;
+    std::map<PriceT, std::deque<Level3Order>, std::greater<>> ref_bids;
+    std::map<PriceT, std::deque<Level3Order>, std::less<>> ref_asks;
+    std::vector<uint64_t> live_ids;
+    std::mt19937_64 rng(20261212);
+    uint64_t next_id = 1;
+
+    auto erase_from_deque = [](auto &book_map, PriceT price, uint64_t id)
+    {
+        auto &dq = book_map[price];
+        auto it = std::find_if(dq.begin(), dq.end(), [&](const Level3Order &o) { return o.order_id == id; });
+        assert(it != dq.end());
+        dq.erase(it);
+        if (dq.empty())
+            book_map.erase(price);
+    };
+
+    auto verify_state = [&]()
+    {
+        assert(builder.bids_empty() == ref_bids.empty());
+        assert(builder.asks_empty() == ref_asks.empty());
+        if (!ref_bids.empty())
+        {
+            assert(builder.best_bid_price() == ref_bids.begin()->first);
+            auto actual = collect_orders(builder.best_bid_queue());
+            std::vector<Level3Order> expected(ref_bids.begin()->second.begin(), ref_bids.begin()->second.end());
+            assert(actual == expected);
+        }
+        if (!ref_asks.empty())
+        {
+            assert(builder.best_ask_price() == ref_asks.begin()->first);
+            auto actual = collect_orders(builder.best_ask_queue());
+            std::vector<Level3Order> expected(ref_asks.begin()->second.begin(), ref_asks.begin()->second.end());
+            assert(actual == expected);
+        }
+    };
+
+    for (uint32_t step = 0; step < 3000; ++step)
+    {
+        uint32_t action = rng() % 4;
+        if (action == 0 || live_ids.empty())
+        {
+            bool is_bid = (rng() & 1ULL) != 0;
+            PriceT price = is_bid ? static_cast<PriceT>(1000 + (rng() % 40))
+                                  : static_cast<PriceT>(1100 + (rng() % 40));
+            uint32_t qty = 10 + (rng() % 90);
+            uint64_t id = next_id++;
+
+            if (is_bid)
+            {
+                builder.on_bid_add(id, price, qty);
+                ref_bids[price].push_back(Level3Order{id, qty});
+            }
+            else
+            {
+                builder.on_ask_add(id, price, qty);
+                ref_asks[price].push_back(Level3Order{id, qty});
+            }
+            oracle_orders.emplace(id, OracleOrder{price, qty, is_bid});
+            live_ids.push_back(id);
+        }
+        else if (action == 1)
+        {
+            uint64_t id = live_ids[rng() % live_ids.size()];
+            auto &info = oracle_orders[id];
+            uint32_t next_qty = 1 + (rng() % 100);
+            info.qty = next_qty;
+
+            builder.on_modify(id, [&](uint32_t &qty) { qty = next_qty; });
+            auto &dq = info.is_bid ? ref_bids[info.price] : ref_asks[info.price];
+            auto it = std::find_if(dq.begin(), dq.end(), [&](const Level3Order &o) { return o.order_id == id; });
+            it->qty = next_qty;
+        }
+        else if (action == 2)
+        {
+            uint64_t id = live_ids[rng() % live_ids.size()];
+            auto &info = oracle_orders[id];
+            PriceT old_price = info.price;
+            PriceT new_price = info.is_bid ? static_cast<PriceT>(1000 + (rng() % 40))
+                                           : static_cast<PriceT>(1100 + (rng() % 40));
+            uint32_t new_qty = 10 + (rng() % 90);
+
+            if (info.is_bid)
+            {
+                builder.on_bid_replace(id, old_price, new_price, new_qty);
+                erase_from_deque(ref_bids, old_price, id);
+                ref_bids[new_price].push_back(Level3Order{id, new_qty});
+            }
+            else
+            {
+                builder.on_ask_replace(id, old_price, new_price, new_qty);
+                erase_from_deque(ref_asks, old_price, id);
+                ref_asks[new_price].push_back(Level3Order{id, new_qty});
+            }
+            info.price = new_price;
+            info.qty = new_qty;
+        }
+        else
+        {
+            size_t pos = rng() % live_ids.size();
+            uint64_t id = live_ids[pos];
+            auto info = oracle_orders[id];
+
+            if (info.is_bid)
+            {
+                builder.on_bid_cancel(id, info.price);
+                erase_from_deque(ref_bids, info.price, id);
+            }
+            else
+            {
+                builder.on_ask_cancel(id, info.price);
+                erase_from_deque(ref_asks, info.price, id);
+            }
+            oracle_orders.erase(id);
+            live_ids[pos] = live_ids.back();
+            live_ids.pop_back();
+        }
+
+        verify_state();
+    }
+
+    std::print("[PASS] {}\n", label);
+}
+
+template <
+    std::unsigned_integral PriceT = uint64_t,
+    uint32_t TOP_CAPACITY = 16,
+    uint32_t MAX_BUCKETS = 128,
+    uint32_t MAX_CHUNKS = 1024,
+    uint32_t CHUNK_CAP = 4>
+void test_matching_sweep_suite(const char *label)
+{
+    using Builder = Level3BookBuilder<
+        PriceT,
+        uint64_t,
+        uint32_t,
+        void,
+        4096,
+        UINT64_MAX,
+        UINT64_MAX - 1,
+        TOP_CAPACITY,
+        MAX_BUCKETS,
+        MAX_CHUNKS,
+        CHUNK_CAP>;
+
+    struct FillRecord
+    {
+        PriceT price;
+        uint64_t resting_id;
+        uint32_t qty;
+    };
+
+    auto collect_orders = [](const Builder &b, const Level3Queue &q)
+    {
+        std::vector<Level3Order> out;
+        b.for_each_order(q, [&](uint64_t id, uint32_t qty) 
+        { 
+            out.push_back(Level3Order{id, qty}); 
+        });
+        return out;
+    };
+
+    Builder b;
+    std::vector<FillRecord> fills;
+    auto record_fill = [&](PriceT price, uint64_t resting_id, uint32_t qty)
+    {
+        fills.push_back(FillRecord{price, resting_id, qty});
+    };
+
+    // 1. Non-crossing orders rest on their respective sides
+    assert(b.submit_bid(1, PriceT{100}, 50u, record_fill) == 50);
+    assert(b.submit_ask(2, PriceT{105}, 60u, record_fill) == 60);
+    assert(fills.empty());
+    assert(b.best_bid_price() == PriceT{100});
+    assert(b.best_ask_price() == PriceT{105});
+
+    // 2. Partial fill of best ask: resting order stays active & modifiable in order_map_
+    fills.clear();
+    assert(b.submit_bid(3, PriceT{105}, 25u, record_fill) == 0);
+    assert(fills.size() == 1);
+    assert(fills[0].price == PriceT{105} && fills[0].resting_id == 2 && fills[0].qty == 25);
+    assert(b.best_ask_price() == PriceT{105});
+    assert((collect_orders(b, b.best_ask_queue()) == std::vector<Level3Order>{{2, 35}}));
+
+    // Verify order 2 is still tracked in order_map_ after partial fill
+    b.on_modify(2, [](uint32_t &qty) { qty = 30; });
+    assert((collect_orders(b, b.best_ask_queue()) == std::vector<Level3Order>{{2, 30}}));
+
+    // 3. Multi-chunk FIFO sweep at single price level (CHUNK_CAP = 4 -> 6 orders = 2 chunks)
+    b.on_ask_add(4, PriceT{105}, 10u);
+    b.on_ask_add(5, PriceT{105}, 20u);
+    b.on_ask_add(6, PriceT{105}, 15u);
+    b.on_ask_add(7, PriceT{105}, 25u);
+    b.on_ask_add(8, PriceT{105}, 40u);
+
+    fills.clear();
+    assert(b.submit_bid(9, PriceT{105}, 85u, record_fill) == 0);
+    assert(fills.size() == 5);
+    assert(fills[0].resting_id == 2 && fills[0].qty == 30);
+    assert(fills[1].resting_id == 4 && fills[1].qty == 10);
+    assert(fills[2].resting_id == 5 && fills[2].qty == 20);
+    assert(fills[3].resting_id == 6 && fills[3].qty == 15);
+    assert(fills[4].resting_id == 7 && fills[4].qty == 10);
+    assert((collect_orders(b, b.best_ask_queue()) == std::vector<Level3Order>{{7, 15}, {8, 40}}));
+
+    // Fully filled orders (2, 4, 5, 6) must be gone from order_map_
+    b.on_modify(2, [](uint32_t &qty) { qty = 999; });
+    b.on_ask_cancel(4, PriceT{105});
+    assert((collect_orders(b, b.best_ask_queue()) == std::vector<Level3Order>{{7, 15}, {8, 40}}));
+
+    // 4. Multi-level sweep across TopOfBook and SpillBook (TOP_CAPACITY = 16 -> add 20 levels)
+    for (uint32_t i = 0; i < 20; ++i)
+    {
+        PriceT p = PriceT{106 + i};
+        uint64_t id = 100 + i;
+        b.on_ask_add(id, p, 10u);
+    }
+
+    fills.clear();
+    // Consumes 105 (55), 106 (10), 107 (10), 108 (10), 109 (10), 110 (10) = 105 total; 15 rests as bid @ 110
+    uint32_t rem = b.submit_bid(200, PriceT{110}, 120u, record_fill);
+    assert(rem == 15);
+    assert(fills.size() == 7);
+    assert(b.best_ask_price() == PriceT{111});
+    assert(b.best_bid_price() == PriceT{110});
+    assert((collect_orders(b, b.best_bid_queue()) == std::vector<Level3Order>{{200, 15}}));
+
+    // 5. IOC sweep: fills crossed levels without resting unfilled remainder
+    fills.clear();
+    uint32_t ioc_rem = b.submit_bid_ioc(PriceT{112}, 35u, record_fill);
+    assert(ioc_rem == 15);
+    assert(fills.size() == 2);
+    assert(b.best_ask_price() == PriceT{113});
+    assert(b.best_bid_price() == PriceT{110});
+
+    // 6. Ask sweep across bids (descending price order: 110 then 100)
+    fills.clear();
+    uint32_t ask_rem = b.submit_ask(300, PriceT{100}, 40u, record_fill);
+    assert(ask_rem == 0);
+    assert(fills.size() == 2);
+    assert(fills[0].price == PriceT{110} && fills[0].resting_id == 200 && fills[0].qty == 15);
+    assert(fills[1].price == PriceT{100} && fills[1].resting_id == 1 && fills[1].qty == 25);
+    assert(b.best_bid_price() == PriceT{100});
+    assert((collect_orders(b, b.best_bid_queue()) == std::vector<Level3Order>{{1, 25}}));
+
+    // Ask IOC sweep exhausting remaining bid @ 100
+    fills.clear();
+    assert(b.submit_ask_ioc(PriceT{95}, 40u, record_fill) == 15);
+    assert(fills.size() == 1);
+    assert(b.bids_empty());
+
+    // Clean up remaining asks (113 .. 125)
+    for (uint32_t i = 7; i < 20; ++i)
+    {
+        b.on_ask_cancel(100 + i, PriceT{106 + i});
+    }
+    assert(b.empty());
+
+    std::println("[PASS] test_matching_sweep_suite: {}", label);
+}
+
+struct TestOrderMeta
+{
+    uint32_t account = 0;
+    uint32_t tag = 0;
+
+    constexpr bool operator==(const TestOrderMeta &) const = default;
+};
+
+static_assert(ColumnElem<TestOrderMeta>);
+
+void test_level3_order_meta_suite()
+{
+    using Builder = Level3BookBuilder<
+        uint64_t,
+        uint64_t,
+        uint32_t,
+        TestOrderMeta,
+        4096,
+        UINT64_MAX,
+        UINT64_MAX - 1,
+        16,
+        128,
+        1024,
+        4>;
+
+    struct OrderSnapshot
+    {
+        uint64_t id;
+        uint32_t qty;
+        TestOrderMeta meta;
+
+        constexpr bool operator==(const OrderSnapshot &) const = default;
+    };
+
+    struct FillSnapshot
+    {
+        uint64_t price;
+        uint64_t resting_id;
+        uint32_t qty;
+        TestOrderMeta meta;
+
+        constexpr bool operator==(const FillSnapshot &) const = default;
+    };
+
+    auto collect_orders = [](const Builder &b, const Level3Queue &q)
+    {
+        std::vector<OrderSnapshot> out;
+        b.for_each_order(q, [&](uint64_t id, uint32_t qty, const TestOrderMeta &meta) 
+        { 
+            out.push_back(OrderSnapshot{id, qty, meta}); 
+        });
+        return out;
+    };
+
+    Builder b;
+
+    // 1. Add orders with metadata across multiple chunks
+    b.on_ask_add(1, 105, 30u, TestOrderMeta{10, 1001});
+    b.on_ask_add(2, 105, 40u, TestOrderMeta{20, 1002});
+    b.on_ask_add(3, 106, 50u, TestOrderMeta{30, 1003});
+
+    assert((collect_orders(b, b.best_ask_queue()) == std::vector<OrderSnapshot>{{1, 30, {10, 1001}},{2, 40, {20, 1002}}}));
+
+    // 2. In-place modify mutating both qty and OrderMeta
+    b.on_modify(2, [](uint32_t &qty, TestOrderMeta &meta)
+    {
+        qty      = 45;
+        meta.tag = 2002; 
+    });
+    assert((collect_orders(b, b.best_ask_queue()) == std::vector<OrderSnapshot>{{1, 30, {10, 1001}}, {2, 45, {20, 2002}}}));
+
+    // 3. Replace updating price, qty, and OrderMeta
+    b.on_ask_replace(1, 105, 104, 25u, TestOrderMeta{11, 1011});
+    assert(b.best_ask_price() == 104);
+    assert((collect_orders(b, b.best_ask_queue()) == std::vector<OrderSnapshot>{{1, 25, {11, 1011}}}));
+
+    // 4. Partial fill passes resting OrderMeta and keeps it intact in order_map_
+    std::vector<FillSnapshot> fills;
+    auto record_fill = [&](uint64_t price, uint64_t resting_id, uint32_t qty, const TestOrderMeta &meta)
+    {
+        fills.push_back(FillSnapshot{price, resting_id, qty, meta});
+    };
+
+    assert(b.submit_bid(100, 104, 10u, record_fill, TestOrderMeta{99, 9001}) == 0);
+    assert((fills == std::vector<FillSnapshot>{ {104, 1, 10, {11, 1011}}, }));
+    assert((collect_orders(b, b.best_ask_queue()) == std::vector<OrderSnapshot>{{1, 15, {11, 1011}}}));
+
+    // 5. Full fill across multiple levels passes erased OrderMeta, and unfilled remainder rests with new OrderMeta
+    fills.clear();
+    uint32_t rem = b.submit_bid(101, 105, 80u, record_fill, TestOrderMeta{77, 7001});
+    assert(rem == 20); // fills 15 @ 104 (id=1) + 45 @ 105 (id=2) = 60; 20 rests as bid @ 105
+    assert((fills == std::vector<FillSnapshot>{{104, 1, 15, {11, 1011}}, {105, 2, 45, {20, 2002}}}));
+    assert(b.best_bid_price() == 105);
+    assert((collect_orders(b, b.best_bid_queue()) == std::vector<OrderSnapshot>{{101, 20, {77, 7001}}}));
+
+    // 6. IOC sweep with metadata callback
+    fills.clear();
+    assert(b.submit_bid_ioc(106, 30u, record_fill) == 0);
+    assert((fills == std::vector<FillSnapshot>{{106, 3, 30, {30, 1003}}}));
+
+    // 7. Cancel remaining orders
+    b.on_bid_cancel(101, 105);
+    b.on_ask_cancel(3, 106);
+    assert(b.empty());
+
+    std::println("[PASS] test_level3_order_meta_suite");
+}
+
+void test_prorata_sweep_suite()
+{
+    struct FillEvent
+    {
+        uint64_t price;
+        uint64_t id;
+        uint32_t qty;
+        bool operator==(const FillEvent &) const = default;
+        auto operator<=>(const FillEvent &) const = default;
+    };
+
+    // 1. Proportional floor + largest-remaining dust rounding
+    {
+        Level3BookBuilder<uint64_t, uint64_t, uint32_t, void, 16, UINT64_MAX, UINT64_MAX - 1, 16, 64, 256, 4> b;
+        b.on_ask_add(1, 100, 25);
+        b.on_ask_add(2, 100, 30);
+        b.on_ask_add(3, 100, 30);
+        b.on_ask_add(4, 100, 15);
+
+        std::vector<FillEvent> fills;
+        uint32_t rem = b.submit_bid_prorata_ioc(100, 11, [&](uint64_t p, uint64_t id, uint32_t q)
+        {
+            fills.push_back(FillEvent{p, id, q});
+        });
+
+        assert(rem == 0);
+        assert((std::multiset<FillEvent>(fills.begin(), fills.end()) == std::multiset<FillEvent>{
+            {100, 1, 2}, {100, 2, 3}, {100, 3, 3}, {100, 4, 1}, // floor pass
+            {100, 2, 1}, {100, 3, 1}                            // dust pass (top 2 by remaining size)
+        }));
+
+        std::vector<std::pair<uint64_t, uint32_t>> resting;
+        b.for_each_order(b.best_ask_queue(), [&](uint64_t id, uint32_t q)
+        {
+            resting.emplace_back(id, q);
+        });
+        assert((resting == std::vector<std::pair<uint64_t, uint32_t>>{
+            {1, 23}, {2, 26}, {3, 26}, {4, 14}
+        }));
+    }
+
+    // 2. Multi-level sweep (full wipeout of level 100 + partial pro-rata on level 101)
+    {
+        Level3BookBuilder<uint64_t, uint64_t, uint32_t, void, 16, UINT64_MAX, UINT64_MAX - 1, 16, 64, 256, 4> b;
+        b.on_ask_add(1, 100, 10);
+        b.on_ask_add(2, 100, 20);
+        b.on_ask_add(3, 101, 40);
+        b.on_ask_add(4, 101, 60);
+
+        std::vector<FillEvent> fills;
+        uint32_t rem = b.submit_bid_prorata(99, 101, 55, [&](uint64_t p, uint64_t id, uint32_t q)
+        {
+            fills.push_back(FillEvent{p, id, q});
+        });
+        assert(rem == 0);
+        assert(b.bids_empty());
+        assert(b.best_ask_price() == 101);
+        assert((fills == std::vector<FillEvent>{
+            {100, 1, 10}, {100, 2, 20},
+            {101, 3, 10}, {101, 4, 15}
+        }));
+    }
+
+    // 3. Deep-level (> 256 orders) threshold binary search path + OrderMeta
+    {
+        struct Meta { uint32_t tag = 0; };
+        Level3BookBuilder<uint64_t, uint64_t, uint32_t, Meta, 1024, UINT64_MAX, UINT64_MAX - 1, 16, 64, 16, 64> b;
+
+        for (uint32_t i = 0; i < 300; ++i)
+            b.on_ask_add(i + 1, 500, (i < 100) ? 20u : 10u, Meta{i + 1});
+
+        uint64_t total_filled = 0;
+        uint32_t dust_fills   = 0;
+        uint32_t rem = b.submit_bid_prorata_ioc(500, 450, [&](uint64_t, uint64_t id, uint32_t q, const Meta &m)
+        {
+            assert(m.tag == id);
+            total_filled += q;
+            if (q == 1 && id <= 50)
+                ++dust_fills;
+        });
+        assert(rem == 0);
+        assert(total_filled == 450);
+        assert(dust_fills == 50);
+    }
+
+    std::println("[PASS] test_prorata_sweep_suite");
+}
+
+
+void test_builders()
+{
+    test_level2_book_builder<uint64_t, 16, 128>("Level2BookBuilder<uint64_t, 16, 128>");
+    test_level2_book_builder<uint32_t, 16, 128>("Level2BookBuilder<uint32_t, 16, 128>");
+
+    test_level3_book_builder<uint64_t, 16, 128, 1024, 4>("Level3BookBuilder<uint64_t, 16, 128, 1024, 4>");
+    test_level3_book_builder<uint32_t, 16, 128, 1024, 4>("Level3BookBuilder<uint32_t, 16, 128, 1024, 4>");
+    test_level3_order_meta_suite();
+
+    test_matching_sweep_suite<uint64_t>("uint64_t price, multi-chunk & spill sweep");
+    test_prorata_sweep_suite();
+}
