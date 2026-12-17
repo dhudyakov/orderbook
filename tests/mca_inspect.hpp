@@ -12,7 +12,7 @@
 
 
 using TopArray = MaskedArray<24, uint64_t, QuoteData64>;
-using TestSpill = SpillBook<uint64_t, QuoteData64, 1024>;
+using TestSpill = SpillBook<uint64_t, QuoteData64, 1024, std::less<>>;
 
 using InspectBook = Book<uint64_t, QuoteData64, 32, 256, std::less<void>, 8, 22>;
 
@@ -58,21 +58,15 @@ std::pair<uint32_t, bool> inspect_top_lower_bound(const TopArray &top, uint64_t 
 }
 
 [[gnu::noinline,gnu::flatten]]
-std::pair<uint32_t, bool> inspect_top_find(const TopArray &top, uint64_t price) noexcept
+void inspect_top_insert(TopArray &top, uint32_t pos, uint64_t price, QuoteData64 data) noexcept
 {
-    return top.find<0>(price);
+    top.insert(pos, price, data);
 }
 
 [[gnu::noinline,gnu::flatten]]
-void inspect_top_insert_at(TopArray &top, uint32_t pos, uint64_t price, QuoteData64 data) noexcept
+void inspect_top_remove(TopArray &top, uint32_t pos) noexcept
 {
-    top.insert_at(pos, price, data);
-}
-
-[[gnu::noinline,gnu::flatten]]
-void inspect_top_remove_at(TopArray &top, uint32_t pos) noexcept
-{
-    top.remove_at(pos);
+    top.remove(pos);
 }
 
 [[gnu::noinline,gnu::flatten]]

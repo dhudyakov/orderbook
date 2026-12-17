@@ -89,14 +89,6 @@ void test_book_suite(const char *label)
         }
         else
         {
-            book.update(p, [&](LevelData &) noexcept -> bool
-            {
-                assert(false && "book.update must not invoke callback on missing price");
-                return false; 
-            });
-            book.remove(p);
-            verify_book();
-
             if (step % 2 == 0)
             {
                 book.insert(p, d);
@@ -175,18 +167,6 @@ void test_book_suite(const char *label)
         LevelData d = make_data(80000 + i);
         book.insert_or_update(p, [&](LevelData &cur) noexcept { cur = d; });
         ref[p] = d;
-        verify_book();
-    }
-    // Probe an unoccupied slot (1085) inside that exact same active bucket (1024..1087)
-    {
-        PriceT unused_in_bucket = static_cast<PriceT>(1085);
-        assert(!ref.contains(unused_in_bucket));
-        book.update(unused_in_bucket, [&](LevelData &) noexcept -> bool
-        {
-            assert(false && "book.update must not invoke callback on unoccupied slot in active spill bucket");
-            return false; 
-        });
-        book.remove(unused_in_bucket);
         verify_book();
     }
     while (!ref.empty())

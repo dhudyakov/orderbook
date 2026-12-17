@@ -28,7 +28,7 @@ template <FastSimdElem PriceT, ColumnElem LevelData, uint32_t MAX_BUCKETS>
 using BucketPool = ObjectPool<Bucket<PriceT, LevelData>, MAX_BUCKETS>;
 
 
-template <FastSimdElem PriceT, ColumnElem LevelData, uint32_t MAX_BUCKETS, typename Compare = std::less<>>
+template <FastSimdElem PriceT, ColumnElem LevelData, uint32_t MAX_BUCKETS, typename Compare>
     requires((MAX_BUCKETS & (MAX_BUCKETS - 1)) == 0 && MAX_BUCKETS <= (1U << 20))
 class SpillBook
 {
@@ -42,15 +42,24 @@ public:
 private:
     static constexpr uint32_t IDX_BITS = 20;
     static constexpr uint64_t IDX_MASK = (1ULL << IDX_BITS) - 1;
-
-    static constexpr bool IS_MIN = Compare{}(PriceT{0}, PriceT{1});
+    static constexpr Compare comp{};
 
     static inline const MaskedArray<64, PriceT> SLOT_OFFSETS = []() 
     {
         MaskedArray<64, PriceT> arr{};
         for (PriceT i = 0; i < 64; ++i)
         {
-            arr.template column<0>().set(i, IS_MIN ? i : -i);
+            arr.template column<0>().set(i, [i]
+            {
+                if constexpr (comp(0, 1))
+                {
+                    return i;
+                }
+                if constexpr (comp(1, 0))
+                {
+                    return -i;
+                }
+            }());
         }
         arr.active_mask = UINT64_MAX;
         return arr;
@@ -59,9 +68,9 @@ private:
     static constexpr PriceT bucket_base(PriceT bucket_id) 
     {
         PriceT base = bucket_id << 6;
-        if constexpr (IS_MIN)
+        if constexpr (comp(0, 1))
             return base;
-        else
+        if constexpr (comp(1, 0))
             return base+63;
     }
 
@@ -71,9 +80,9 @@ private:
         uint32_t slot = [&]()
         {
             PriceT base = bucket_base(bucket_id);
-            if constexpr (IS_MIN)
+            if constexpr (comp(0, 1))
                 return price - base;
-            else
+            if constexpr (comp(1, 0))
                 return base - price;
         }();
         return {bucket_id, slot};
@@ -128,11 +137,11 @@ public:
         return [&](uint32_t slot)
         {
             auto base = bucket_base(pool[idx].bucket_id);
-            if constexpr (IS_MIN)
+            if constexpr (comp(0, 1))
             {
                 return base + slot;
             }
-            else
+            if constexpr (comp(1, 0))
             {
                 return base - slot;
             }
@@ -162,7 +171,7 @@ public:
         if (!idx || !pool[*idx].levels.contains(slot))
             return;
 
-        pool[*idx].levels.template update_at<0>(slot, std::forward<Fn>(fn));
+        pool[*idx].levels.template update<0>(slot, std::forward<Fn>(fn));
     }
     
     template <std::invocable<LevelData &> Fn>
@@ -182,7 +191,7 @@ public:
         {
             levels.set(slot, LevelData{});
         }
-        levels.template update_at<0>(slot, std::forward<Fn>(fn));
+        levels.template update<0>(slot, std::forward<Fn>(fn));
     }
 
     void remove_level(PriceT price) 
@@ -203,7 +212,7 @@ public:
     }
 
     template <typename SrcArray>
-    [[gnu::noinline, gnu::cold]]
+    [[gnu::noinline]]
     void push_front(PriceT price, SrcArray &src, uint32_t src_offset, uint32_t count) 
     {
         auto bucket_id = price >> 6;
@@ -214,19 +223,29 @@ public:
             return i;
         });
 
-        const auto *src_price_bytes = reinterpret_cast<const std::byte *>(src.template column<0>().regs) + src_offset * sizeof(PriceT);
         auto pmask = _bzhi_u32(UINT32_MAX, count);
-        __m512i vprices = PTr::loadu(pmask, src_price_bytes);
-        __m512i vbase = PTr::set(bucket_base(bucket_id));
-        __m512i vslots = IS_MIN ? PTr::sub(vprices, vbase) : PTr::sub(vbase, vprices);
-        uint64_t slot_bits = PTr::slots_to_bitmask(vslots, pmask);
+        __m512i vslots = [&]
+        { 
+            const auto *bytes = reinterpret_cast<const std::byte *>(src.template column<0>().regs) + src_offset * sizeof(PriceT);
+            __m512i vprices = PTr::loadu(pmask, bytes);
+            __m512i vbase = PTr::set(bucket_base(bucket_id));
 
-        pool[idx].levels.template scatter_from<1, 0>(src, src_offset, count, to_vidx32(vslots), slot_bits);
+            if constexpr (comp(0, 1))
+            {
+                return PTr::sub(vprices, vbase);
+            }
+            if constexpr (comp(1, 0))
+            {
+                return PTr::sub(vbase, vprices);
+            }
+        }();
+
+        pool[idx].levels.template scatter_from<1, 0>(src, src_offset, count, to_vidx32(vslots), PTr::slots_to_bitmask(vslots, pmask));
     }
 
     // Gathers up to needed levels into dst[dst_offset ..] (col 0 = PriceT, col 1 = LevelData)
     template <uint32_t DstCap>
-    [[gnu::noinline, gnu::cold]]
+    [[gnu::noinline]]
     uint32_t pop_up_to(MaskedArray<DstCap, PriceT, LevelData> &dst, uint32_t dst_offset, uint32_t needed) 
     {
         if (heap.empty())

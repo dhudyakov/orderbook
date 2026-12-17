@@ -14,19 +14,20 @@ class BlockHeap
 {
     using RawKey = RawKeyOf<KeyT>;
     using KeyVec = std::simd::vec<RawKey>;
-
+    
+    static constexpr Compare comp{};
     static constexpr uint32_t B = KeyVec::size();
     static constexpr uint32_t ROOT_POS = B - 1;
-
-    static_assert(Compare{}(RawKey{0}, RawKey{1}) != Compare{}(RawKey{1}, RawKey{0}));
-
-    static constexpr bool IS_MIN = Compare{}(RawKey{0}, RawKey{1});
-    static constexpr RawKey RAW_EMPTY = IS_MIN ? ~RawKey{0} : RawKey{0};
-    static constexpr KeyT EMPTY_KEY = std::bit_cast<KeyT>(RAW_EMPTY);
+    static constexpr KeyT EMPTY_KEY = std::bit_cast<KeyT>([] -> RawKey
+    {
+        if constexpr (comp(0, 1))
+            return ~RawKey{0};
+        if constexpr (comp(1, 0))
+            return  RawKey{0};
+    }());
 
     alignas(64) KeyT heap[MAX_ELEMS + (2 * B)];
     uint32_t end_pos = ROOT_POS - 1;
-    [[no_unique_address]] Compare comp{};
 
     static constexpr uint32_t parent_of(uint32_t pos) 
     {
@@ -85,19 +86,25 @@ class BlockHeap
                 if constexpr (sizeof(RawKey) == 8)
                 {
                     __m512i vchild = std::bit_cast<__m512i>(children);
-                    return IS_MIN ? _mm512_reduce_min_epu64(vchild)
-                                  : _mm512_reduce_max_epu64(vchild);
+                    if constexpr (comp(0, 1))
+                        return _mm512_reduce_min_epu64(vchild);
+                    if constexpr (comp(1, 0))
+                        return _mm512_reduce_max_epu64(vchild);
                 }
                 else if constexpr (sizeof(RawKey) == 4)
                 {
                     __m512i vchild = std::bit_cast<__m512i>(children);
-                    return IS_MIN ? _mm512_reduce_min_epu32(vchild)
-                                  : _mm512_reduce_max_epu32(vchild);
+                    if constexpr (comp(0, 1))
+                        return _mm512_reduce_min_epu32(vchild);
+                    if constexpr (comp(1, 0))
+                        return _mm512_reduce_max_epu32(vchild);
                 }
                 else
                 {
-                    return IS_MIN ? std::simd::reduce_min(children)
-                                  : std::simd::reduce_max(children);
+                    if constexpr (comp(0, 1))
+                        return std::simd::reduce_min(children);
+                    if constexpr (comp(1, 0))
+                        return std::simd::reduce_max(children);
                 }
             }();
             KeyT best_child = std::bit_cast<KeyT>(best_raw);

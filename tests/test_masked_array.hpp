@@ -151,21 +151,21 @@ void test_masked_array_suite(const char *label)
 
         // Insert at pos 5 (between sparse slots 2 and 10; shifts 10 -> 11 across ZMM boundary 7/8)
         auto [p2, d2] = make_val(3);
-        arr.insert_at(5, p2, std::move(d2));
+        arr.insert(5, p2, std::move(d2));
         for (uint32_t i = CAPACITY - 1; i > 5; --i)
             ref[i] = std::move(ref[i - 1]);
         ref[5] = make_val(3);
         verify();
 
         // Remove an EMPTY gap slot (pos 3, between 2 and 5; shifts 5->4 and 11->10)
-        arr.remove_at(3);
+        arr.remove(3);
         for (uint32_t i = 3; i + 1 < CAPACITY; ++i)
             ref[i] = std::move(ref[i + 1]);
         ref[CAPACITY - 1].reset();
         verify();
 
         // Remove an OCCUPIED slot (pos 4; shifts 10 -> 9)
-        arr.remove_at(4);
+        arr.remove(4);
         for (uint32_t i = 4; i + 1 < CAPACITY; ++i)
             ref[i] = std::move(ref[i + 1]);
         ref[CAPACITY - 1].reset();
@@ -192,7 +192,7 @@ void test_masked_array_suite(const char *label)
         verify();
     }
 
-    // 2. Sparse lower_bound_or_find (ExactOnly = false and ExactOnly = true)
+    // 2. Sparse lower_bound_or_find
     {
         constexpr bool IS_MIN = Compare{}(PriceT{0}, PriceT{1});
         constexpr uint32_t SPARSE_SLOTS[] = {1, 5, 8, 14, CAPACITY - 1};
@@ -214,26 +214,21 @@ void test_masked_array_suite(const char *label)
         {
             PriceT target = ref[SPARSE_SLOTS[i]]->first;
             auto [pos1, found1] = arr.template find<0>(target, Compare{});
-            auto [pos2, found2] = arr.template find<0>(target);
             assert(found1 && pos1 == SPARSE_SLOTS[i]);
-            assert(found2 && pos2 == SPARSE_SLOTS[i]);
         }
 
         // Misses: before first, between sparse slots, and past last
         PriceT before_first = IS_MIN ? PriceT{50} : PriceT{600};
         auto [b_pos, b_found] = arr.template find<0>(before_first, Compare{});
         assert(!b_found && b_pos == SPARSE_SLOTS[0]);
-        assert((!arr.template find<0>(before_first).second));
 
         PriceT between_1_2 = IS_MIN ? PriceT{130} : PriceT{470};
         auto [m_pos, m_found] = arr.template find<0>(between_1_2, Compare{});
         assert(!m_found && m_pos == SPARSE_SLOTS[2]);
-        assert((!arr.template find<0>(between_1_2).second));
 
         PriceT after_last = IS_MIN ? PriceT{999} : PriceT{10};
         auto [e_pos, e_found] = arr.template find<0>(after_last, Compare{});
         assert(!e_found && e_pos == SPARSE_SLOTS[K - 1] + 1);
-        assert((!arr.template find<0>(after_last).second));
 
         arr.clear();
         clear_ref();
@@ -243,14 +238,14 @@ void test_masked_array_suite(const char *label)
         auto [empty_pos, empty_found] = arr.template find<0>(PriceT{100}, Compare{});
         assert(!empty_found && empty_pos == 0);
     }
-
+    
     // 3. scatter_from -> gather_to -> erase_mask across sparse 64-slot bucket
     {
         constexpr uint32_t N = 6;
         for (uint32_t i = 0; i < N; ++i)
         {
             auto [p, d] = make_val(200 + i);
-            arr.insert_at(i, p, std::move(d));
+            arr.insert(i, p, std::move(d));
         }
 
         MaskedArray<64, LevelData> bucket;
@@ -298,7 +293,7 @@ void test_masked_array_suite(const char *label)
         verify();
     }
 
-    // 4. 3,000 randomized sparse operations: set, erase, insert_at (occupied & gap), remove_at (occupied & gap), erase_mask
+    // 4. 3,000 randomized sparse operations: set, erase, insert (occupied & gap), remove (occupied & gap), erase_mask
     for (uint32_t step = 0; step < 3000; ++step)
     {
         uint32_t op = rng() % 5;
@@ -324,7 +319,7 @@ void test_masked_array_suite(const char *label)
                 uint32_t max_pos = arr.active_mask ? (highest + 1) : (CAPACITY - 1);
                 uint32_t pos = rng() % (max_pos + 1);
                 auto [p, d] = make_val(1000 + step);
-                arr.insert_at(pos, p, std::move(d));
+                arr.insert(pos, p, std::move(d));
                 for (uint32_t i = CAPACITY - 1; i > pos; --i)
                     ref[i] = std::move(ref[i - 1]);
                 ref[pos] = make_val(1000 + step);
@@ -333,7 +328,7 @@ void test_masked_array_suite(const char *label)
         else if (op == 3)
         {
             uint32_t pos = rng() % CAPACITY;
-            arr.remove_at(pos);
+            arr.remove(pos);
             for (uint32_t i = pos; i + 1 < CAPACITY; ++i)
                 ref[i] = std::move(ref[i + 1]);
             ref[CAPACITY - 1].reset();
@@ -361,7 +356,7 @@ void test_masked_array_suite(const char *label)
 
 void test_masked_array_general_suite()
 {
-    // 1. Move-only non-trivial type: insert_at, remove_at, scatter_from, gather_to, erase_mask
+    // 1. Move-only non-trivial type: insert, remove, scatter_from, gather_to, erase_mask
     assert(TrackedOrderList::live_objects == 0);
     {
         MaskedArray<16, uint64_t, TrackedOrderList> src;
@@ -371,10 +366,10 @@ void test_masked_array_general_suite()
         // Every column slot is default-initialized (16 + 64 + 16 = 96 live instances)
         assert(TrackedOrderList::live_objects == 96);
 
-        src.insert_at(0, 1000ULL, TrackedOrderList{1, {10, 11}});
-        src.insert_at(1, 1005ULL, TrackedOrderList{2, {20, 21, 22}});
-        src.insert_at(2, 1010ULL, TrackedOrderList{3, {30}});
-        src.insert_at(1, 1002ULL, TrackedOrderList{4, {40, 41}});
+        src.insert(0, 1000ULL, TrackedOrderList{1, {10, 11}});
+        src.insert(1, 1005ULL, TrackedOrderList{2, {20, 21, 22}});
+        src.insert(2, 1010ULL, TrackedOrderList{3, {30}});
+        src.insert(1, 1002ULL, TrackedOrderList{4, {40, 41}});
 
         assert(src.count() == 4);
         assert(src.get<1>(1).id == 4 && src.get<1>(1).orders.size() == 2);
@@ -394,7 +389,7 @@ void test_masked_array_general_suite()
         assert(src.get<1>(2).orders.empty());
 
         // Gather from sparse bucket slots into dst at offset 1
-        dst.insert_at(0, 999ULL, TrackedOrderList{9, {99}});
+        dst.insert(0, 999ULL, TrackedOrderList{9, {99}});
         bucket.gather_to<0, 1>(dst, 1, slot_bits);
         bucket.erase_mask(slot_bits);
 
@@ -407,8 +402,8 @@ void test_masked_array_general_suite()
         assert(dst.get<1>(1).id == 4 && dst.get<1>(1).orders.size() == 2);
         assert(dst.get<1>(2).id == 2 && dst.get<1>(2).orders.size() == 3);
 
-        // remove_at shifts remaining elements and resets vacated tail slot
-        dst.remove_at(1);
+        // remove shifts remaining elements and resets vacated tail slot
+        dst.remove(1);
         assert(dst.count() == 2);
         assert(dst.get<1>(1).id == 2 && dst.get<1>(1).orders.size() == 3);
         assert(dst.get<1>(2).id == 0 && dst.get<1>(2).orders.empty());

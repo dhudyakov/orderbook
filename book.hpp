@@ -39,10 +39,10 @@ public:
 
 private:
     static constexpr uint32_t P_REGS = TOP_CAPACITY / PTr::LANES;
+    static constexpr Compare comp{};
 
     Top top;
     Spill spill;
-    [[no_unique_address]] Compare comp{};
 
     void spill_tail()
     {
@@ -65,33 +65,6 @@ private:
         }
     }
 
-    void insert_new_at(uint32_t pos, PriceT price, LevelData data)
-    {
-        uint32_t cnt = top.count();
-        if (pos == cnt)
-        {
-            if (cnt < TOP_CAPACITY && (spill.empty() || comp(price, spill.best_price())))
-            {
-                top.insert_at(pos, price, data);
-            }
-            else
-            {
-                spill.add_level(price, data);
-            }
-            return;
-        }
-
-        if (cnt == TOP_CAPACITY)
-        {
-            spill_tail();
-            if (pos >= top.count())
-            {
-                spill.add_level(price, data);
-                return;
-            }
-        }
-        top.insert_at(pos, price, data);
-    }
 
 public:
     explicit Book(Pool &pool) : spill(pool) {}
@@ -103,88 +76,98 @@ public:
     const Top &get_top() const { return top; }
     const Spill &get_spill() const { return spill; }
 
-    void insert(PriceT price, auto &&data)
+    void insert(PriceT price, LevelData data)
     {
         auto [pos, _] = top.find(price, comp);
-        insert_new_at(pos, price, std::forward<decltype(data)>(data));
+        insert_at(pos, price, data);
     }
 
     void update(PriceT price, std::invocable<LevelData &> auto &&fn)
     {
-        if (auto [pos, found] = top.template find<0>(price); found)
-        {
-            top.template update_at<1>(pos, std::forward<decltype(fn)>(fn));
-            return;
-        }
-        spill.update_level(price, std::forward<decltype(fn)>(fn));
+        auto [pos, _] = top.find(price, comp); 
+        update_at(pos, price, std::forward<decltype(fn)>(fn));
     }
 
     void insert_or_update(PriceT price, std::invocable<LevelData &> auto &&fn)
     {
         auto [pos, found] = top.find(price, comp);
-        if (!found)
+        uint32_t cnt      = top.count();
+
+        if (pos < cnt)
         {
-            if (pos == top.count() && !spill.empty())
+            if (found)
             {
-                spill.insert_or_update_level(price, std::forward<decltype(fn)>(fn));
-                return;
+                top.template update<1>(pos, std::forward<decltype(fn)>(fn));
             }
-            insert_new_at(pos, price, LevelData{});
-            if (pos >= top.count())
+            else
             {
-                spill.update_level(price, std::forward<decltype(fn)>(fn));
-                return;
+                LevelData data{};
+                std::forward<decltype(fn)>(fn)(data);
+                insert_at(pos, price, data);
             }
+            return;
         }
-        top.template update_at<1>(pos, std::forward<decltype(fn)>(fn));
+
+        if (cnt < TOP_CAPACITY && (spill.empty() || comp(price, spill.best_price())))
+        {
+            LevelData data{};
+            std::forward<decltype(fn)>(fn)(data);
+            top.append(price, data);
+            return;
+        }
+
+        spill.insert_or_update_level(price, std::forward<decltype(fn)>(fn));
     }
 
     void remove(PriceT price)
     {
-        if (auto [pos, found] = top.template find<0>(price); found)
+        auto [pos, _] = top.find(price, comp); 
+        remove_at(pos, price);
+    }
+    
+    void insert_at(uint32_t level_idx, PriceT price, LevelData data)
+    {
+        uint32_t cnt = top.count();
+        if (level_idx < cnt)
         {
-            top.remove_at(pos);
-            maybe_refill();
+            if (cnt == TOP_CAPACITY)
+                spill_tail();
+            if (level_idx < top.count())
+            {
+                top.insert(level_idx, price, data);
+                return;
+            }
+        }
+        else if (level_idx == cnt && cnt < TOP_CAPACITY && (spill.empty() || comp(price, spill.best_price())))
+        {
+            top.append(price, data);
             return;
         }
-        if (!spill.empty())
-        {
-            spill.remove_level(price);
-        }
+
+        spill.add_level(price, data);
     }
+
 
     void update_at(uint32_t level_idx, PriceT price, std::invocable<LevelData &> auto &&fn)
     {
         if (level_idx < top.count())
         {
-            top.template update_at<1>(level_idx, std::forward<decltype(fn)>(fn));
+            top.template update<1>(level_idx, std::forward<decltype(fn)>(fn));
             return;
         }
         spill.update_level(price, std::forward<decltype(fn)>(fn));
     }
 
-    void insert_at(uint32_t level_idx, PriceT price, LevelData data)
-    {
-        if (level_idx <= top.count())
-        {
-            insert_new_at(level_idx, price, data);
-            return;
-        }
-        spill.add_level(price, data);
-    }
 
     void remove_at(uint32_t level_idx, PriceT price)
     {
         if (level_idx < top.count())
         {
-            top.remove_at(level_idx);
+            top.remove(level_idx);
             maybe_refill();
             return;
         }
-        if (!spill.empty())
-        {
-            spill.remove_level(price);
-        }
+        spill.remove_level(price);
     }
 
     template <std::invocable<PriceT, LevelData &> ConsumeLevelFn>
@@ -200,7 +183,7 @@ public:
             }
             
             std::pair<bool, bool> step{};
-            top.template update_at<1>(0, [&](LevelData &data)
+            top.template update<1>(0, [&](LevelData &data)
             { 
                 step = std::forward<ConsumeLevelFn>(consume_level)(best_p, data); 
             });
@@ -208,7 +191,7 @@ public:
             auto [level_empty, keep_sweeping] = step;
             if (level_empty)
             {
-                top.remove_at(0);
+                top.remove(0);
                 maybe_refill();
             }
             if (!keep_sweeping)

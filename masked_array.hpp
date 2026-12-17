@@ -58,7 +58,7 @@ struct MaskedColumn
         elems[idx] = std::forward<decltype(val)>(val);
     }
 
-    void insert_at(uint32_t pos, uint32_t count, auto &&val)
+    void insert(uint32_t pos, uint32_t count, auto &&val)
     {
         [[assume(pos <= count && count < CAPACITY)]];
         for (uint32_t i = count; i > pos; --i)
@@ -68,7 +68,7 @@ struct MaskedColumn
         elems[pos] = std::forward<decltype(val)>(val);
     }
 
-    void remove_at(uint32_t pos, uint32_t count)
+    void remove(uint32_t pos, uint32_t count)
     {
         [[assume(pos < count && count <= CAPACITY)]];
         for (uint32_t i = pos + 1; i < count; ++i)
@@ -108,7 +108,7 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
 #pragma GCC diagnostic pop
     }
 
-    void insert_at(uint32_t pos, uint32_t count, ElemT val) noexcept
+    void insert(uint32_t pos, uint32_t count, ElemT val) noexcept
     {
         uint32_t target_reg = pos / LANES;
         uint32_t last_reg = count / LANES;
@@ -131,7 +131,7 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
 #pragma GCC diagnostic pop
     }
 
-    void remove_at(uint32_t pos, uint32_t count) noexcept
+    void remove(uint32_t pos, uint32_t count) noexcept
     {
         uint32_t target_reg = pos / LANES;
         uint32_t last_reg = (count - 1) / LANES;
@@ -227,9 +227,9 @@ struct MaskedArray
     }
 
 
-    template <size_t Col = 0, typename KeyT = ElemTs...[Col], typename Compare = std::equal_to<>>
+    template <size_t Col = 0, typename KeyT = ElemTs...[Col], typename Compare>
         requires FastSimdElem<ElemTs... [Col]>
-    std::pair<uint32_t, bool> find(KeyT key, Compare comp = {}) const 
+    std::pair<uint32_t, bool> find(KeyT key, Compare comp) const 
     {
         using ElemT = ElemTs...[Col];
         using Tr    = RegTraits<ElemT>;
@@ -243,33 +243,25 @@ struct MaskedArray
 
         for (uint32_t r = 0; r < N_REGS && valid_all; ++r, valid_all >>= LANES) 
         {
-            auto [m_bound, m_eq] = [&]()  -> std::pair<MaskT, MaskT> 
+            auto reg = col.regs[r];
+            auto m_bound = [&]() -> MaskT
             {
-                if constexpr (comp(ElemT{0}, ElemT{1}) || comp(ElemT{1}, ElemT{0})) 
+                if constexpr (comp(ElemT{0}, ElemT{1})) 
                 {
-                    auto m_le = Tr::cmple(valid_all, vtarget, col.regs[r]);
-                    auto m_ge = Tr::cmpge(valid_all, vtarget, col.regs[r]);
-                    if constexpr (comp(ElemT{0}, ElemT{1})) 
-                    {
-                        return {m_le, m_le & m_ge};
-                    } 
-                    else 
-                    {
-                        return {m_ge, m_le & m_ge};
-                    }
-                }
-                else
+                    return Tr::cmple(valid_all, vtarget, reg);
+                } 
+                if constexpr (comp(ElemT{1}, ElemT{0})) 
                 {
-                    auto eq = Tr::cmpeq(valid_all, vtarget, col.regs[r]);
-                    return {eq, eq};
+                    return Tr::cmpge(valid_all, vtarget, reg);
                 }
             }();
 
             if (m_bound) 
             {
+                auto eq = Tr::cmpeq(valid_all, vtarget, reg);        
                 uint32_t pos = r * LANES + std::countr_zero(m_bound);
                 [[assume(pos < CAPACITY && ((active_mask >> pos) & 1ULL) != 0)]];
-                return {pos, m_eq != 0};
+                return {pos, eq != 0};
             }
         }
         return {64u - std::countl_zero(active_mask), false}; 
@@ -282,7 +274,7 @@ struct MaskedArray
 
     template <typename... Args>
         requires(sizeof...(Args) == sizeof...(ElemTs))
-    void insert_at(uint32_t pos, Args &&...vals)
+    void insert(uint32_t pos, Args &&...vals)
     {
         [[assume(pos < CAPACITY)]];
         uint64_t bit = 1ULL << pos;
@@ -291,13 +283,13 @@ struct MaskedArray
 
         template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
         {
-            column<I>().insert_at(pos, end_idx, std::forward<Args...[I]>(vals...[I]));
+            column<I>().insert(pos, end_idx, std::forward<Args...[I]>(vals...[I]));
         }
         active_mask = _pdep_u64(active_mask, ~bit) | bit;
     }
 
     template <size_t Col = 0, std::invocable<ElemTs... [Col] &> Fn>
-    void update_at(uint32_t slot, Fn &&fn)
+    void update(uint32_t slot, Fn &&fn)
     {
         if constexpr (FastSimdElem<ElemTs...[Col]>)
         {
@@ -311,7 +303,7 @@ struct MaskedArray
         }
     }
 
-    void remove_at(uint32_t pos)
+    void remove(uint32_t pos)
     {
         [[assume(pos < CAPACITY)]];
         uint64_t bit = 1ULL << pos;
@@ -320,9 +312,22 @@ struct MaskedArray
 
         template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
         {
-            column<I>().remove_at(pos, count);
+            column<I>().remove(pos, count);
         }
         active_mask = _pext_u64(active_mask, ~bit);
+    }
+
+    template <typename... Args>
+        requires(sizeof...(Args) == sizeof...(ElemTs))
+    void append(Args &&...vals) 
+    {
+        uint32_t idx = count();
+        [[assume(idx < CAPACITY)]];
+        active_mask |= (1ULL << idx);
+        template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
+        {
+            column<I>().set(idx, std::forward<Args...[I]>(vals...[I]));
+        }
     }
 
     template <size_t Col>
