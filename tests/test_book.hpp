@@ -10,11 +10,11 @@
 #include "../book.hpp"
 
 
-template <typename PriceT, typename LevelData, uint32_t TOP_CAP, typename Compare>
+template <typename PriceT, PriceT TICK_SIZE, typename LevelData, uint32_t TOP_CAP, typename Compare>
 void test_book_suite(const char *label)
 {
     constexpr uint32_t MAX_BUCKETS = 256;
-    using OrderBook = Book<PriceT, LevelData, TOP_CAP, MAX_BUCKETS, Compare>;
+    using OrderBook = Book<PriceT, TICK_SIZE, LevelData, TOP_CAP, MAX_BUCKETS, Compare>;
 
     typename OrderBook::Pool pool;
     OrderBook book(pool);
@@ -22,6 +22,7 @@ void test_book_suite(const char *label)
 
     std::map<PriceT, LevelData, Compare> ref;
     std::mt19937_64 rng(99);
+    constexpr bool IS_ASK = Compare{}(0ULL, 1ULL);
 
     auto make_data = [](uint32_t seed) -> LevelData
     {
@@ -61,7 +62,7 @@ void test_book_suite(const char *label)
     // 1. Mixed insert / repeated update / upsert / insert_or_update across TopOfBook and SpillBook
     for (uint32_t step = 0; step < 2000; ++step)
     {
-        PriceT p = static_cast<PriceT>(100 + (rng() % 2000));
+        PriceT p = static_cast<PriceT>((100 + (rng() % 2000)) * TICK_SIZE);
         LevelData d = make_data(10 + step);
 
         if (step % 4 == 0)
@@ -113,9 +114,8 @@ void test_book_suite(const char *label)
         ref[p3] = d3;
         verify_book();
 
-        constexpr bool IS_ASK = Compare{}(0ULL, 1ULL);
-        PriceT new_p = IS_ASK ? static_cast<PriceT>(ref.begin()->first - 1)
-                              : static_cast<PriceT>(ref.begin()->first + 1);
+        PriceT new_p = IS_ASK ? static_cast<PriceT>(ref.begin()->first - TICK_SIZE)
+                            : static_cast<PriceT>(ref.begin()->first + TICK_SIZE);
 
         LevelData new_d = make_data(99999);
         book.insert_at(0, new_p, new_d);
@@ -143,8 +143,9 @@ void test_book_suite(const char *label)
     // 4. Boundary churn: fill TopOfBook, push down via repeated best-price inserts, then sweep best-price removes
     for (uint32_t i = 0; i < TOP_CAP + 30; ++i)
     {
-        PriceT p = Compare{}(0ULL, 1ULL) ? static_cast<PriceT>((100 - i) << 6)
-                                         : static_cast<PriceT>((20 + i) << 6);
+        PriceT p = IS_ASK ? static_cast<PriceT>((100 - i) * (TICK_SIZE << 6))
+                        : static_cast<PriceT>((20 + i) * (TICK_SIZE << 6));
+
         LevelData d = make_data(70000 + i);
         book.insert(p, d);
         ref[p] = d;
@@ -162,8 +163,10 @@ void test_book_suite(const char *label)
     // 5. Dense single-bucket spill: all elements in one 64-tick bucket (1024..1087)
     for (uint32_t i = 0; i < TOP_CAP + 20; ++i)
     {
-        PriceT p = Compare{}(0ULL, 1ULL) ? static_cast<PriceT>(1024 + (TOP_CAP + 20 - 1 - i))
-                                         : static_cast<PriceT>(1024 + i);
+        PriceT bucket_start = 16 * (TICK_SIZE << 6);
+        PriceT p = IS_ASK ? static_cast<PriceT>(bucket_start + (TOP_CAP + 20 - 1 - i) * TICK_SIZE)
+                                         : static_cast<PriceT>(bucket_start + i * TICK_SIZE);
+
         LevelData d = make_data(80000 + i);
         book.insert_or_update(p, [&](LevelData &cur) noexcept { cur = d; });
         ref[p] = d;
@@ -181,15 +184,46 @@ void test_book_suite(const char *label)
     std::println("[PASS] {}", label);
 }
 
+template <typename PriceT, typename LevelData, uint32_t TOP_CAP, typename Compare>
+void run_book_ticks(std::string_view base_label)
+{
+    auto exchange_ticks = []() consteval
+    {
+        if constexpr (sizeof(PriceT) == 4)
+        {
+            return std::array
+            {
+                1U, 5U, 10U, 50U, 100U, 500U, 1000U
+            };
+        }
+        if constexpr (sizeof(PriceT) == 8)
+        {
+            return std::array
+            {
+                1ULL, 100ULL, 100'000ULL, 500'000ULL, 1'000'000ULL,
+                2'500'000ULL, 5'000'000ULL, 7'812'500ULL, 10'000'000ULL,
+                12'500'000ULL, 15'625'000ULL, 31'250'000ULL, 50'000'000ULL,
+                100'000'000ULL, 250'000'000ULL, 500'000'000ULL, 1'000'000'000ULL
+            };
+        }
+    };
+
+    template for (constexpr PriceT TICK : exchange_ticks())
+    {
+        auto label = std::format("{} [tick={}]", base_label, TICK);
+        test_book_suite<PriceT, TICK, LevelData, TOP_CAP, Compare>(label.c_str());
+    }
+}
+
 void test_book()
 {
-    test_book_suite<uint64_t, QuoteData64, 24, std::less<>>("Book<uint64_t, QuoteData64, 24, 256, std::less<>>");
-    test_book_suite<uint32_t, QuoteData32, 32, std::less<>>("Book<uint32_t, QuoteData32, 32, 256, std::less<>>");
-    test_book_suite<uint32_t, QuoteData64, 32, std::less<>>("Book<uint32_t, QuoteData64, 32, 256, std::less<>>");
-    test_book_suite<uint64_t, QuoteData32, 24, std::less<>>("Book<uint64_t, QuoteData32, 24, 256, std::less<>>");
+    run_book_ticks<uint64_t, QuoteData64, 24, std::less<>>("Book<uint64_t, QuoteData64, 24, 256, std::less<>>");
+    run_book_ticks<uint32_t, QuoteData32, 32, std::less<>>("Book<uint32_t, QuoteData32, 32, 256, std::less<>>");
+    run_book_ticks<uint32_t, QuoteData64, 32, std::less<>>("Book<uint32_t, QuoteData64, 32, 256, std::less<>>");
+    run_book_ticks<uint64_t, QuoteData32, 24, std::less<>>("Book<uint64_t, QuoteData32, 24, 256, std::less<>>");
 
-    test_book_suite<uint64_t, QuoteData64, 24, std::greater<>>("Book<uint64_t, QuoteData64, 24, 256, std::greater<>>");
-    test_book_suite<uint32_t, QuoteData32, 32, std::greater<>>("Book<uint32_t, QuoteData32, 32, 256, std::greater<>>");
-    test_book_suite<uint32_t, QuoteData64, 32, std::greater<>>("Book<uint32_t, QuoteData64, 32, 256, std::greater<>>");
-    test_book_suite<uint64_t, QuoteData32, 24, std::greater<>>("Book<uint64_t, QuoteData32, 24, 256, std::greater<>>");
+    run_book_ticks<uint64_t, QuoteData64, 24, std::greater<>>("Book<uint64_t, QuoteData64, 24, 256, std::greater<>>");
+    run_book_ticks<uint32_t, QuoteData32, 32, std::greater<>>("Book<uint32_t, QuoteData32, 32, 256, std::greater<>>");
+    run_book_ticks<uint32_t, QuoteData64, 32, std::greater<>>("Book<uint32_t, QuoteData64, 32, 256, std::greater<>>");
+    run_book_ticks<uint64_t, QuoteData32, 24, std::greater<>>("Book<uint64_t, QuoteData32, 24, 256, std::greater<>>");
 }

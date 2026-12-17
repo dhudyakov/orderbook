@@ -12,9 +12,9 @@
 
 
 using TopArray = MaskedArray<24, uint64_t, QuoteData64>;
-using TestSpill = SpillBook<uint64_t, QuoteData64, 1024, std::less<>>;
+using TestSpill = SpillBook<uint64_t, 1, QuoteData64, 1024, std::less<>>;
 
-using InspectBook = Book<uint64_t, QuoteData64, 32, 256, std::less<void>, 8, 22>;
+using InspectBook = Book<uint64_t, 1, QuoteData64, 32, 256, std::less<void>, 8, 22>;
 
 using InspectL3Book = Level3BookBuilder<
     uint64_t,

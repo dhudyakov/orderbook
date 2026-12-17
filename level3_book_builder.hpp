@@ -45,8 +45,8 @@ public:
         std::tuple<uint32_t, OrderMeta>>;
     using OrderMap = SimdBucketHashMap<OrderIdT, MapValue, MAX_ORDER_SLOTS, EMPTY_ORDER_ID, TOMBSTONE_ORDER_ID>;
     using LevelPool = BucketPool<PriceT, Level3Queue, MAX_BUCKETS>;
-    using AskBook = Book<PriceT, Level3Queue, TOP_CAPACITY, MAX_BUCKETS, std::less<>, MAX_SPILL, REFILL_THRESHOLD>;
-    using BidBook = Book<PriceT, Level3Queue, TOP_CAPACITY, MAX_BUCKETS, std::greater<>, MAX_SPILL, REFILL_THRESHOLD>;
+    using AskBook = Book<PriceT, 1, Level3Queue, TOP_CAPACITY, MAX_BUCKETS, std::less<>, MAX_SPILL, REFILL_THRESHOLD>;
+    using BidBook = Book<PriceT, 1, Level3Queue, TOP_CAPACITY, MAX_BUCKETS, std::greater<>, MAX_SPILL, REFILL_THRESHOLD>;
     using Orders = ChunkPool<MAX_CHUNKS, CHUNK_CAP, OrderIdT, QtyT>;
 
 private:

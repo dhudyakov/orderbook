@@ -9,7 +9,7 @@
 #include "avx512_ops.hpp"
 
 template <IndexableKey KeyT, uint32_t MAX_ELEMS, typename Compare = std::less<>>
-    requires((MAX_ELEMS & (MAX_ELEMS - 1)) == 0 && MAX_ELEMS >= std::simd::vec<RawKeyOf<KeyT>>::size())
+    requires (std::has_single_bit(MAX_ELEMS) && MAX_ELEMS >= std::simd::vec<RawKeyOf<KeyT>>::size())
 class BlockHeap
 {
     using RawKey = RawKeyOf<KeyT>;

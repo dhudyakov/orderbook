@@ -22,8 +22,8 @@ public:
     };
 
     using Pool = BucketPool<PriceT, LevelData, MAX_BUCKETS>;
-    using AskBook = Book<PriceT, LevelData, TOP_CAPACITY, MAX_BUCKETS, std::less<>, MAX_SPILL, REFILL_THRESHOLD>;
-    using BidBook = Book<PriceT, LevelData, TOP_CAPACITY, MAX_BUCKETS, std::greater<>, MAX_SPILL, REFILL_THRESHOLD>;
+    using AskBook = Book<PriceT, 1, LevelData, TOP_CAPACITY, MAX_BUCKETS, std::less<>, MAX_SPILL, REFILL_THRESHOLD>;
+    using BidBook = Book<PriceT, 1, LevelData, TOP_CAPACITY, MAX_BUCKETS, std::greater<>, MAX_SPILL, REFILL_THRESHOLD>;
 
 private:
     Pool pool;

@@ -7,11 +7,10 @@
 
 #include "../spill_book.hpp"
 
-
-template <typename PriceT, typename LevelData, typename Compare>
+template <typename PriceT, PriceT TICK_SIZE = 1, typename LevelData, typename Compare>
 void test_spill_book_suite(const char *label)
 {
-    using Book = SpillBook<PriceT, LevelData, 256, Compare>;
+    using Book = SpillBook<PriceT, TICK_SIZE, LevelData, 256, Compare>;
     constexpr uint32_t LANES = Book::BATCH_LANES;
 
     typename Book::Pool pool;
@@ -31,7 +30,7 @@ void test_spill_book_suite(const char *label)
 
     auto ref_insert = [&](PriceT p, const LevelData &d)
     {
-        ref[static_cast<PriceT>(p >> 6)][p] = d;
+        ref[static_cast<PriceT>((p / TICK_SIZE) >> 6)][p] = d;
     };
 
     auto expected_best_price = [&]() -> PriceT
@@ -42,7 +41,7 @@ void test_spill_book_suite(const char *label)
     // 1. Sparse add_level + in-place updates across multiple 64-tick buckets
     for (uint32_t i = 0; i < 600; ++i)
     {
-        PriceT p = static_cast<PriceT>(64 + (rng() % 4096));
+        PriceT p = static_cast<PriceT>((64 + (rng() % 4096)) * TICK_SIZE);
         LevelData d = make_data(10 + i);
         book.add_level(p, d);
         ref_insert(p, d);
@@ -53,26 +52,24 @@ void test_spill_book_suite(const char *label)
 
     // 2. No-op update_level / remove_level on missing slots inside active buckets + in-place update_level
     {
-        // Completely missing bucket
-        book.remove_level(static_cast<PriceT>(63));
-        book.update_level(static_cast<PriceT>(63), [&](LevelData &) noexcept -> bool
+        book.remove_level(static_cast<PriceT>(63 * TICK_SIZE));
+        book.update_level(static_cast<PriceT>(63 * TICK_SIZE), [&](LevelData &) noexcept -> bool
         {
             assert(false && "update_level must not invoke callback on missing bucket");
-            return false; 
+            return false;
         });
 
-        // Missing slot inside an existing active bucket (shared bucket_id)
         for (const auto &[bid, inner] : ref)
         {
             for (uint32_t off = 0; off < 64; ++off)
             {
-                PriceT candidate = static_cast<PriceT>((bid << 6) + off);
+                PriceT candidate = static_cast<PriceT>(((bid << 6) + off) * TICK_SIZE);
                 if (!inner.contains(candidate))
                 {
                     book.update_level(candidate, [&](LevelData &) noexcept -> bool
                     {
                         assert(false && "update_level must not invoke callback on inactive slot in active bucket");
-                        return false; 
+                        return false;
                     });
                     book.remove_level(candidate);
                     assert(book.best_price() == expected_best_price());
@@ -82,14 +79,13 @@ void test_spill_book_suite(const char *label)
             break;
         }
 
-        // In-place update_level on an existing active level
         auto &first_bucket = ref.begin()->second;
         PriceT active_p = first_bucket.begin()->first;
         LevelData updated = make_data(77777);
         book.update_level(active_p, [&](LevelData &cur) noexcept -> bool
         {
             cur = updated;
-            return true; 
+            return true;
         });
         first_bucket[active_p] = updated;
         assert(book.best_price() == expected_best_price());
@@ -97,28 +93,26 @@ void test_spill_book_suite(const char *label)
 
     // 2b. insert_or_update_level (inserts missing levels + mutates existing levels in-place)
     {
-        // Insert into an existing bucket
         PriceT exist_bid = ref.begin()->first;
         for (uint32_t off = 0; off < 64; ++off)
         {
-            PriceT candidate = static_cast<PriceT>((exist_bid << 6) + off);
+            PriceT candidate = static_cast<PriceT>(((exist_bid << 6) + off) * TICK_SIZE);
             if (!ref[exist_bid].contains(candidate))
             {
                 LevelData d_init = make_data(11111);
                 book.insert_or_update_level(candidate, [&](LevelData &cur) noexcept
                 {
                     assert(cur == LevelData{});
-                    cur = d_init; 
+                    cur = d_init;
                 });
                 ref_insert(candidate, d_init);
                 assert(book.best_price() == expected_best_price());
 
-                // Mutate that same level in place via insert_or_update_level
                 LevelData d_next = make_data(22222);
                 book.insert_or_update_level(candidate, [&](LevelData &cur) noexcept
                 {
                     assert(cur == d_init);
-                    cur = d_next; 
+                    cur = d_next;
                 });
                 ref_insert(candidate, d_next);
                 assert(book.best_price() == expected_best_price());
@@ -126,8 +120,7 @@ void test_spill_book_suite(const char *label)
             }
         }
 
-        // Insert into a brand-new bucket via insert_or_update_level
-        PriceT new_p = static_cast<PriceT>(128 + 7);
+        PriceT new_p = static_cast<PriceT>((128 + 7) * TICK_SIZE);
         LevelData d_new = make_data(33333);
         book.insert_or_update_level(new_p, [&](LevelData &cur) noexcept { cur = d_new; });
         ref_insert(new_p, d_new);
@@ -138,34 +131,35 @@ void test_spill_book_suite(const char *label)
     {
         MaskedArray<32, PriceT, LevelData> src;
 
-        PriceT front_bid = (Compare{}(0ULL, 1ULL)
-                               ? static_cast<PriceT>(1)
-                               : static_cast<PriceT>(ref.begin()->first + 2)) <<6;
+        PriceT front_bid_ticks = (Compare{}(0ULL, 1ULL)
+                                      ? static_cast<PriceT>(1)
+                                      : static_cast<PriceT>(ref.begin()->first + 2)) << 6;
+        PriceT front_base = static_cast<PriceT>(front_bid_ticks * TICK_SIZE);
 
         constexpr uint32_t SRC_OFFSET = 5;
         constexpr uint32_t COUNT = 4;
 
         for (uint32_t k = 0; k < COUNT; ++k)
         {
-            PriceT p = static_cast<PriceT>(front_bid + 8 + k * 4);
+            PriceT p = static_cast<PriceT>(front_base + (8 + k * 4) * TICK_SIZE);
             LevelData d = make_data(9000 + k);
             src.set(SRC_OFFSET + k, p, d);
             ref_insert(p, d);
         }
 
-        book.push_front(front_bid, src, SRC_OFFSET, COUNT);
+        book.push_front(front_base, src, SRC_OFFSET, COUNT);
         assert(book.best_price() == expected_best_price());
 
         MaskedArray<32, PriceT, LevelData> src2;
         for (uint32_t k = 0; k < 3; ++k)
         {
-            PriceT p = static_cast<PriceT>(front_bid  + 12 + k * 4);
+            PriceT p = static_cast<PriceT>(front_base + (12 + k * 4) * TICK_SIZE);
             LevelData d = make_data(9500 + k);
             src2.set(2 + k, p, d);
             ref_insert(p, d);
         }
 
-        book.push_front(front_bid, src2, 2, 3);
+        book.push_front(front_base, src2, 2, 3);
         assert(book.best_price() == expected_best_price());
     }
 
@@ -207,8 +201,8 @@ template <typename PriceT, typename LevelData>
 void test_shared_pool_both_sides(const char *label)
 {
     using Pool = BucketPool<PriceT, LevelData, 128>;
-    using AskBook = SpillBook<PriceT, LevelData, 128, std::less<>>;
-    using BidBook = SpillBook<PriceT, LevelData, 128, std::greater<>>;
+    using AskBook = SpillBook<PriceT, 1, LevelData, 128, std::less<>>;
+    using BidBook = SpillBook<PriceT, 1, LevelData, 128, std::greater<>>;
 
     Pool pool;
     AskBook asks(pool);
@@ -362,15 +356,25 @@ void test_spill_book()
 {
     test_order_pool_suite();
 
-    test_spill_book_suite<uint64_t, QuoteData64, std::less<>>("SpillBook<uint64_t, QuoteData64, std::less<>>");
-    test_spill_book_suite<uint32_t, QuoteData32, std::less<>>("SpillBook<uint32_t, QuoteData32, std::less<>>");
-    test_spill_book_suite<uint32_t, QuoteData64, std::less<>>("SpillBook<uint32_t, QuoteData64, std::less<>>");
-    test_spill_book_suite<uint64_t, QuoteData32, std::less<>>("SpillBook<uint64_t, QuoteData32, std::less<>>");
+    // Sub-dollar / raw 1-tick ($0.0001)
+    test_spill_book_suite<uint64_t, 1, QuoteData64, std::less<>>("SpillBook u64 tick=1 min");
+    test_spill_book_suite<uint64_t, 1, QuoteData64, std::greater<>>("SpillBook u64 tick=1 max");
+    test_spill_book_suite<uint32_t, 1, QuoteData32, std::less<>>("SpillBook u32 tick=1 min");
+    test_spill_book_suite<uint32_t, 1, QuoteData32, std::greater<>>("SpillBook u32 tick=1 max");
 
-    test_spill_book_suite<uint64_t, QuoteData64, std::greater<>>("SpillBook<uint64_t, QuoteData64, std::greater<>>");
-    test_spill_book_suite<uint32_t, QuoteData32, std::greater<>>("SpillBook<uint32_t, QuoteData32, std::greater<>>");
-    test_spill_book_suite<uint32_t, QuoteData64, std::greater<>>("SpillBook<uint32_t, QuoteData64, std::greater<>>");
-    test_spill_book_suite<uint64_t, QuoteData32, std::greater<>>("SpillBook<uint64_t, QuoteData32, std::greater<>>");
+    // Standard US Equities penny tick ($0.01 = 100 at 10,000 scale)
+    test_spill_book_suite<uint64_t, 100, QuoteData64, std::less<>>("SpillBook u64 tick=100 ($0.01) min");
+    test_spill_book_suite<uint32_t, 100, QuoteData32, std::less<>>("SpillBook u32 tick=100 ($0.01) min");
+    test_spill_book_suite<uint32_t, 100, QuoteData32, std::greater<>>("SpillBook u32 tick=100 ($0.01) max");
+
+    // Half-penny Reg NMS tick-constrained equities ($0.005 = 50 at 10,000 scale)
+    test_spill_book_suite<uint64_t, 50, QuoteData64, std::less<>>("SpillBook u64 tick=50 ($0.005) min");
+    test_spill_book_suite<uint64_t, 50, QuoteData64, std::greater<>>("SpillBook u64 tick=50 ($0.005) max");
+
+    // CME E-mini ES/NQ quarter-point tick (0.25 = 25 at 100 scale)
+    test_spill_book_suite<uint64_t, 25, QuoteData64, std::less<>>("SpillBook u64 tick=25 (0.25) min");
+    test_spill_book_suite<uint64_t, 25, QuoteData64, std::greater<>>("SpillBook u64 tick=25 (0.25) max");
+
 
     test_shared_pool_both_sides<uint64_t, QuoteData64>("SharedPool<uint64_t, QuoteData64>");
     test_shared_pool_both_sides<uint32_t, QuoteData32>("SharedPool<uint32_t, QuoteData32>");

@@ -9,21 +9,20 @@
 
 template <
     std::unsigned_integral PriceT,
+    PriceT TICK_SIZE,
     ColumnElem LevelData,
     uint32_t TOP_CAPACITY,
     uint32_t MAX_BUCKETS,
     typename Compare,
-    uint32_t MAX_SPILL = std::min(RegTraits<PriceT>::LANES, column_batch_lanes<LevelData>()),
+    uint32_t MAX_SPILL = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES,
     uint32_t REFILL_THRESHOLD = (TOP_CAPACITY > MAX_SPILL + 2) ? (TOP_CAPACITY - MAX_SPILL - 2) : 0>
-    requires(
-        (sizeof(PriceT) == 4 || sizeof(PriceT) == 8) &&
+    requires (
+        FastSimdElem<PriceT> &&
+        (TICK_SIZE >= 1) &&
         (TOP_CAPACITY % RegTraits<PriceT>::LANES == 0) &&
-        TOP_CAPACITY <= 64 &&
-        (MAX_BUCKETS & (MAX_BUCKETS - 1)) == 0 &&
-        MAX_BUCKETS <= (1U << 20) &&
-        MAX_SPILL >= 1 &&
-        MAX_SPILL <= std::min(RegTraits<PriceT>::LANES, column_batch_lanes<LevelData>()) &&
-        REFILL_THRESHOLD <= TOP_CAPACITY - std::min(RegTraits<PriceT>::LANES, column_batch_lanes<LevelData>()))
+        (TOP_CAPACITY > MAX_SPILL) &&
+        (MAX_SPILL >= 1 && MAX_SPILL <= SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES) &&
+        (REFILL_THRESHOLD >= 1 && REFILL_THRESHOLD <= TOP_CAPACITY - SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES))
 class Book
 {
 public:
@@ -31,11 +30,9 @@ public:
     using DTr = RegTraits<LevelData>;
     using Pool = BucketPool<PriceT, LevelData, MAX_BUCKETS>;
     using Top = MaskedArray<TOP_CAPACITY, PriceT, LevelData>;
-    using Spill = SpillBook<PriceT, LevelData, MAX_BUCKETS, Compare>;
+    using Spill = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>;
 
     static constexpr uint32_t BATCH_LANES = Top::MAX_BATCH_LANES;
-    static_assert(TOP_CAPACITY > MAX_SPILL && REFILL_THRESHOLD >= 1,
-                  "TOP_CAPACITY must exceed MAX_SPILL so spill_tail never empties top_");
 
 private:
     static constexpr uint32_t P_REGS = TOP_CAPACITY / PTr::LANES;
@@ -48,8 +45,22 @@ private:
     {
         __m512i last_reg = top.template column<0>().regs[P_REGS - 1];
         PriceT worst_p = PTr::lane0(PTr::alignr_right1(last_reg, last_reg));
-        auto same_mask = PTr::cmple(~typename PTr::MaskT{0}, _mm512_xor_si512(last_reg, PTr::set(worst_p)), PTr::set(63));
-        uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(std::popcount(same_mask)), MAX_SPILL);
+        
+        auto same_mask = [&]
+        {
+            PriceT bucket_id = worst_p / (TICK_SIZE << 6);
+            if constexpr (comp(0, 1))
+            {
+                PriceT lo = bucket_id * (TICK_SIZE << 6);
+                return PTr::cmple(~typename PTr::MaskT{0}, PTr::set(lo), last_reg);
+            }
+            if constexpr (comp(1, 0))
+            {
+                PriceT hi = (bucket_id + 1) * (TICK_SIZE << 6) - TICK_SIZE;
+                return PTr::cmple(~typename PTr::MaskT{0}, last_reg, PTr::set(hi));
+            }
+        }();
+        uint32_t count = std::min<uint32_t>(std::popcount(same_mask), MAX_SPILL);
         uint32_t offset = TOP_CAPACITY - count;
 
         spill.push_front(worst_p, top, offset, count);

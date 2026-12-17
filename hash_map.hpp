@@ -14,9 +14,9 @@ template <
     uint32_t CAPACITY,
     KeyT EMPTY_KEY,
     KeyT TOMBSTONE>
-    requires((CAPACITY & (CAPACITY - 1)) == 0 &&
-             (CAPACITY >= std::simd::vec<RawKeyOf<KeyT>>::size()) &&
-             (to_bits(EMPTY_KEY) != to_bits(TOMBSTONE)))
+    requires (std::has_single_bit(CAPACITY) &&
+              CAPACITY >= std::simd::vec<RawKeyOf<KeyT>>::size() &&
+              to_bits(EMPTY_KEY) != to_bits(TOMBSTONE))
 class SimdBucketHashMap
 {
     using RawKey   = RawKeyOf<KeyT>;

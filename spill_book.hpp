@@ -28,8 +28,13 @@ template <FastSimdElem PriceT, ColumnElem LevelData, uint32_t MAX_BUCKETS>
 using BucketPool = ObjectPool<Bucket<PriceT, LevelData>, MAX_BUCKETS>;
 
 
-template <FastSimdElem PriceT, ColumnElem LevelData, uint32_t MAX_BUCKETS, typename Compare>
-    requires((MAX_BUCKETS & (MAX_BUCKETS - 1)) == 0 && MAX_BUCKETS <= (1U << 20))
+template <
+    std::unsigned_integral PriceT,
+    PriceT TICK_SIZE,
+    ColumnElem LevelData,
+    uint32_t MAX_BUCKETS,
+    typename Compare>
+    requires (FastSimdElem<PriceT> && TICK_SIZE >= 1 && (TICK_SIZE << 6) < (1ULL << 52))
 class SpillBook
 {
 public:
@@ -44,7 +49,7 @@ private:
     static constexpr uint64_t IDX_MASK = (1ULL << IDX_BITS) - 1;
     static constexpr Compare comp{};
 
-    static inline const MaskedArray<64, PriceT> SLOT_OFFSETS = []() 
+    static inline const auto SLOT_OFFSETS = []() 
     {
         MaskedArray<64, PriceT> arr{};
         for (PriceT i = 0; i < 64; ++i)
@@ -53,11 +58,11 @@ private:
             {
                 if constexpr (comp(0, 1))
                 {
-                    return i;
+                    return i * TICK_SIZE;
                 }
                 if constexpr (comp(1, 0))
                 {
-                    return -i;
+                    return -(i * TICK_SIZE);
                 }
             }());
         }
@@ -67,25 +72,57 @@ private:
 
     static constexpr PriceT bucket_base(PriceT bucket_id) 
     {
-        PriceT base = bucket_id << 6;
+        PriceT base = bucket_id * (TICK_SIZE << 6);
         if constexpr (comp(0, 1))
             return base;
         if constexpr (comp(1, 0))
-            return base+63;
+            return base + 63 * TICK_SIZE;
     }
 
-    static constexpr std::pair<PriceT,uint32_t> get_bucket(PriceT price)
+    static constexpr std::pair<PriceT, uint32_t> get_bucket(PriceT price)
     {
-        PriceT bucket_id = price >> 6;
+        PriceT bucket_id = price / (TICK_SIZE << 6);
         uint32_t slot = [&]()
         {
             PriceT base = bucket_base(bucket_id);
-            if constexpr (comp(0, 1))
-                return price - base;
-            if constexpr (comp(1, 0))
-                return base - price;
+            PriceT diff = [&]
+            {
+                if constexpr (comp(0, 1))
+                    return price - base;
+                if constexpr (comp(1, 0))
+                    return base - price;
+            }();
+            if constexpr (TICK_SIZE == 1)
+                return diff;
+            else
+                return diff / TICK_SIZE;
         }();
         return {bucket_id, slot};
+    }
+
+    static __m512i div_tick(__m512i vdiff)
+    {
+        if constexpr (TICK_SIZE == 1)
+        {
+            return vdiff;
+        }
+        else
+        {
+            const __m512i vmagic = _mm512_set1_epi64(((1ULL << 52) + TICK_SIZE - 1) / TICK_SIZE);
+            const __m512i vzero = _mm512_setzero_si512();
+            if constexpr (sizeof(PriceT) == 8)
+            {
+                return _mm512_madd52hi_epu64(vzero, vdiff, vmagic);
+            }
+            if constexpr (sizeof(PriceT) == 4)
+            {
+                __m512i veven = _mm512_and_si512(vdiff, _mm512_set1_epi64(0xFFFFFFFFULL));
+                __m512i vodd = _mm512_srli_epi64(vdiff, 32);
+                __m512i qeven = _mm512_madd52hi_epu64(vzero, veven, vmagic);
+                __m512i qodd = _mm512_slli_epi64(_mm512_madd52hi_epu64(vzero, vodd, vmagic), 32);
+                return _mm512_or_si512(qeven, qodd);
+            }
+        }
     }
 
     using HashMap = SimdBucketHashMap<PriceT, uint32_t, MAX_BUCKETS * 2,
@@ -114,16 +151,12 @@ private:
         };
     }
 
-    static __m512i to_vidx32(__m512i vslots) 
+    static __m512i to_vidx32(__m512i vslots, auto pmask) 
     {
         if constexpr (sizeof(PriceT) == 8)
-        {
-            return _mm512_castsi256_si512(_mm512_cvtepi64_epi32(vslots));
-        }
-        else
-        {
-            return vslots;
-        }
+            return _mm512_castsi256_si512(_mm512_maskz_cvtepi64_epi32(pmask, vslots));
+        if constexpr (sizeof(PriceT) == 4)
+            return _mm512_maskz_mov_epi32(pmask, vslots);
     }
 
 public:
@@ -139,14 +172,15 @@ public:
             auto base = bucket_base(pool[idx].bucket_id);
             if constexpr (comp(0, 1))
             {
-                return base + slot;
+                return base + slot * TICK_SIZE;
             }
             if constexpr (comp(1, 0))
             {
-                return base - slot;
+                return base - slot * TICK_SIZE;
             }
         }(std::countr_zero(pool[idx].levels.active_mask));
     }
+
 
     void add_level(PriceT price, auto &&data) 
     {
@@ -215,7 +249,7 @@ public:
     [[gnu::noinline]]
     void push_front(PriceT price, SrcArray &src, uint32_t src_offset, uint32_t count) 
     {
-        auto bucket_id = price >> 6;
+        auto bucket_id = price / (TICK_SIZE << 6);
         uint32_t idx = map.insert(bucket_id, [&]() 
         {
             uint32_t i = pool.allocate(bucket_id);
@@ -229,18 +263,21 @@ public:
             const auto *bytes = reinterpret_cast<const std::byte *>(src.template column<0>().regs) + src_offset * sizeof(PriceT);
             __m512i vprices = PTr::loadu(pmask, bytes);
             __m512i vbase = PTr::set(bucket_base(bucket_id));
-
-            if constexpr (comp(0, 1))
+            __m512i vdiff = [&]
             {
-                return PTr::sub(vprices, vbase);
-            }
-            if constexpr (comp(1, 0))
-            {
-                return PTr::sub(vbase, vprices);
-            }
+                if constexpr (comp(0, 1))
+                {
+                    return PTr::sub(vprices, vbase);
+                }
+                if constexpr (comp(1, 0))
+                {
+                    return PTr::sub(vbase, vprices);
+                }
+            }();
+            return div_tick(vdiff);
         }();
 
-        pool[idx].levels.template scatter_from<1, 0>(src, src_offset, count, to_vidx32(vslots), PTr::slots_to_bitmask(vslots, pmask));
+        pool[idx].levels.template scatter_from<1, 0>(src, src_offset, count, to_vidx32(vslots, pmask), PTr::slots_to_bitmask(vslots, pmask));
     }
 
     // Gathers up to needed levels into dst[dst_offset ..] (col 0 = PriceT, col 1 = LevelData)
