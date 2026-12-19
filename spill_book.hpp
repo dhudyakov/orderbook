@@ -13,13 +13,23 @@
 #include "hash_map.hpp"
 
 template <FastSimdElem PriceT, ColumnElem LevelData>
-struct alignas(64) Bucket 
+struct Bucket
 {
-    [[no_unique_address]] MaskedArray<64, LevelData> levels{};
-    PriceT   bucket_id = 0;
-    uint32_t heap_pos  = 0;
+    BoundStorageType<
+        1,
+        OffsetMaskedArray<64, 0, LevelData>,
+        PriceT,
+        uint32_t,
+        MaskedArrayStorage<64, LevelData>> levels{};
+    
+    PriceT bucket_id = 0;
+    uint32_t heap_pos = 0;
+    MaskedArrayStorage<64, LevelData> levels_storage;
 
-    explicit Bucket(PriceT bid = 0)  : bucket_id(bid) {}
+    explicit Bucket(PriceT bid = 0) noexcept : bucket_id(bid)
+    {
+        static_assert(has_valid_storage_offset(^^Bucket::levels, ^^Bucket::levels_storage));
+    }
 };
 
 
@@ -281,9 +291,9 @@ public:
     }
 
     // Gathers up to needed levels into dst[dst_offset ..] (col 0 = PriceT, col 1 = LevelData)
-    template <uint32_t DstCap>
+    template <uint32_t DstCap, ptrdiff_t DstOff>
     [[gnu::noinline]]
-    uint32_t pop_up_to(MaskedArray<DstCap, PriceT, LevelData> &dst, uint32_t dst_offset, uint32_t needed) 
+    uint32_t pop_up_to(OffsetMaskedArray<DstCap, DstOff, PriceT, LevelData> &dst, uint32_t dst_offset, uint32_t needed)
     {
         if (heap.empty())
             return 0;

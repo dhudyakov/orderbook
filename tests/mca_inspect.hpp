@@ -9,7 +9,7 @@
 #include "../object_pool.hpp"
 #include "../level2_book_builder.hpp"
 #include "../level3_book_builder.hpp"
-
+#include "../composite_book.hpp"
 
 using TopArray = MaskedArray<24, uint64_t, QuoteData64>;
 using TestSpill = SpillBook<uint64_t, 1, QuoteData64, 1024, std::less<>>;
@@ -217,4 +217,56 @@ uint32_t inspect_l3_submit_bid_prorata(InspectL3Book &book, uint64_t order_id, u
     {
         fill_sink += p + id + q;
     });
+}
+
+
+using InspectCompositeMixed3 = CompositeBook<
+    8,
+    std::less<>,
+    VenueSpec<uint32_t, 100>,
+    VenueSpec<uint32_t, 10'000>,
+    VenueSpec<uint64_t, 10'000'000ULL>>;
+
+using InspectComposite8 = CompositeBook<
+    8,
+    std::less<>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint64_t, 100ULL>>;
+
+using InspectComposite10 = CompositeBook<
+    8,
+    std::less<>,
+    VenueSpec<uint32_t, 100>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint32_t, 100>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint32_t, 100>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint32_t, 100>,
+    VenueSpec<uint64_t, 100ULL>,
+    VenueSpec<uint32_t, 100>,
+    VenueSpec<uint64_t, 100ULL>>;
+
+[[gnu::noinline]]
+InspectCompositeMixed3::MergedTop inspect_composite_merge_mixed3(const InspectCompositeMixed3 &cb)
+{
+    return cb.merge_top();
+}
+
+[[gnu::noinline]]
+InspectComposite8::MergedTop inspect_composite_merge_8(const InspectComposite8 &cb)
+{
+    return cb.merge_top();
+}
+
+[[gnu::noinline]]
+InspectComposite10::MergedTop inspect_composite_merge_10(const InspectComposite10 &cb)
+{
+    return cb.merge_top();
 }

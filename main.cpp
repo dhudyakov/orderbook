@@ -13,6 +13,7 @@
 #include "tests/test_spill_book.hpp"
 #include "tests/test_book.hpp"
 #include "tests/test_builders.hpp"
+#include "tests/test_composite_book.hpp"
 #include "tests/mca_inspect.hpp"
 
 
@@ -24,5 +25,6 @@ int main()
     test_spill_book();
     test_book();
     test_builders();
+    test_composite_book();
     return 0;
 }

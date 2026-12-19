@@ -8,33 +8,30 @@
 #include "spill_book.hpp"
 
 template <
-    std::unsigned_integral PriceT,
+    FastSimdElem PriceT,
     PriceT TICK_SIZE,
+    ptrdiff_t TOP_STORAGE_OFFSET,
     ColumnElem LevelData,
     uint32_t TOP_CAPACITY,
     uint32_t MAX_BUCKETS,
     typename Compare,
     uint32_t MAX_SPILL = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES,
-    uint32_t REFILL_THRESHOLD = (TOP_CAPACITY > MAX_SPILL + 2) ? (TOP_CAPACITY - MAX_SPILL - 2) : 0>
-    requires (
-        FastSimdElem<PriceT> &&
-        (TICK_SIZE >= 1) &&
-        (TOP_CAPACITY % RegTraits<PriceT>::LANES == 0) &&
-        (TOP_CAPACITY > MAX_SPILL) &&
-        (MAX_SPILL >= 1 && MAX_SPILL <= SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES) &&
-        (REFILL_THRESHOLD >= 1 && REFILL_THRESHOLD <= TOP_CAPACITY - SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES))
-class Book
+    uint32_t REFILL_THRESHOLD = std::max(1U, TOP_CAPACITY / 4)>
+class OffsetBook
 {
 public:
     using PTr = RegTraits<PriceT>;
     using DTr = RegTraits<LevelData>;
     using Pool = BucketPool<PriceT, LevelData, MAX_BUCKETS>;
-    using Top = MaskedArray<TOP_CAPACITY, PriceT, LevelData>;
+    using Top = OffsetMaskedArray<TOP_CAPACITY, TOP_STORAGE_OFFSET, PriceT, LevelData>;
+    using TopStorage = typename Top::Storage;
     using Spill = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>;
+    using Self = OffsetBook;
 
+    static constexpr ptrdiff_t TOP_OFFSET = TOP_STORAGE_OFFSET;
     static constexpr uint32_t BATCH_LANES = Top::MAX_BATCH_LANES;
 
-private:
+protected:
     static constexpr uint32_t P_REGS = TOP_CAPACITY / PTr::LANES;
     static constexpr Compare comp{};
 
@@ -78,7 +75,7 @@ private:
 
 
 public:
-    explicit Book(Pool &pool) : spill(pool) {}
+    explicit OffsetBook(Pool &pool) : spill(pool) {}
 
     bool empty() const { return top.is_empty(); }
     PriceT best_price() const { return top.template top<0>(); }
@@ -210,5 +207,32 @@ public:
                 break;
             }
         }
+    }
+};
+
+
+template <
+    FastSimdElem PriceT,
+    PriceT TICK_SIZE,
+    ColumnElem LevelData,
+    uint32_t TOP_CAPACITY,
+    uint32_t MAX_BUCKETS,
+    typename Compare = std::less<>,
+    uint32_t MAX_SPILL = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES,
+    uint32_t REFILL_THRESHOLD = std::max(1U, TOP_CAPACITY / 4)>
+class Book : public BoundStorageType<
+    2,
+    OffsetBook<PriceT, TICK_SIZE, 0, LevelData, TOP_CAPACITY, MAX_BUCKETS, Compare, MAX_SPILL, REFILL_THRESHOLD>,
+    MaskedArrayStorage<TOP_CAPACITY, PriceT, LevelData>>
+{
+    MaskedArrayStorage<TOP_CAPACITY, PriceT, LevelData> top_storage;
+
+public:
+    using Pool = BucketPool<PriceT, LevelData, MAX_BUCKETS>;
+
+    explicit Book(Pool &pool) noexcept
+        : Book::Self(pool)
+    {
+        static_assert(has_valid_storage_offset(^^Book::top, ^^Book::top_storage));
     }
 };

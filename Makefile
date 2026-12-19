@@ -1,6 +1,6 @@
 # Compiler configuration
 CXX       := g++-16
-CXXFLAGS  := -std=c++26 -O3 -Wall -Wextra -march=graniterapids -MMD -MP -fno-stack-protector
+CXXFLAGS  := -std=c++26 -O3 -freflection --param=max-inline-insns-single=1000 --param=large-function-insns=10000 --param=large-function-growth=500  --param=max-inline-insns-auto=500 -Wall -Wextra -march=graniterapids -MMD -MP -fno-stack-protector
 SDE       := ~/sde/sde64
 BUILD_DIR := /tmp/lob_build
 
