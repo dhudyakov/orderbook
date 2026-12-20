@@ -124,46 +124,27 @@ private:
         return ((TOP_SIZE + VENUE_MAX_SPILL<Spec> + lanes - 1) / lanes) * lanes;
     }();
 
-    template <typename Spec, ptrdiff_t TOP_OFFSET = 0>
-    using VenueOffsetBook = OffsetBook<
+
+    template <typename Spec>
+    using VenueTopStorage = MaskedArrayStorage<VENUE_TOP_CAP<Spec>, typename Spec::Price, QtyT>;
+
+    template <typename Spec>
+    using VenueBook = BasicBook<
         typename Spec::Price,
         Spec::tick_size,
-        TOP_OFFSET,
+        StoragePtr,
         QtyT,
         VENUE_TOP_CAP<Spec>,
         TOTAL_BUCKETS_FOR<typename Spec::Price>,
         Compare,
         VENUE_MAX_SPILL<Spec>,
         MIN_REFILL>;
-        
-    template <typename Spec>
-    using VenueTopStorage = MaskedArrayStorage<VENUE_TOP_CAP<Spec>, typename Spec::Price, QtyT>;
-    
+
+
     using TopStoragesLayout = StructTuple<VenueTopStorage<Specs>...>;
     using TopStoragesStruct = typename TopStoragesLayout::Type;
-    using UnboundBooksLayout = StructTuple<VenueOffsetBook<Specs, 0>...>;
-    using SectionLayout = StructTuple<VenuePoolsTuple, typename UnboundBooksLayout::Type, TopStoragesStruct>;
-    
-    static constexpr auto BOOKS_START = SectionLayout::OFFSETS[1];
-    static constexpr auto STORAGE_START = SectionLayout::OFFSETS[2];
-    static constexpr auto BOOK_OFFSETS = UnboundBooksLayout::OFFSETS;
-    static constexpr auto STORAGE_OFFSETS = TopStoragesLayout::OFFSETS;
+    using VenueBooksTuple   = PackedStruct<VenueBook<Specs>...>;
 
-    template <size_t I>
-    static constexpr ptrdiff_t VENUE_TOP_OFFSET = (STORAGE_START + STORAGE_OFFSETS[I]) - (BOOKS_START + BOOK_OFFSETS[I]);
-
-    template <size_t I>
-    using VenueBookAt = VenueOffsetBook<Specs...[I], VENUE_TOP_OFFSET<I>>;
-
-    static consteval std::meta::info make_books_tuple()
-    {
-        std::vector<std::meta::info> books;
-        for (size_t i = 0; i < NUM_VENUES; ++i)
-            books.push_back(std::meta::dealias(std::meta::substitute(^^VenueBookAt, {std::meta::reflect_constant(i)})));
-        return std::meta::substitute(^^PackedStruct, books);
-    }
-
-    using VenueBooksTuple = typename [: make_books_tuple() :];
 
     template <typename ElemT>
     struct ChunkVecs
@@ -214,6 +195,13 @@ private:
         }
     };
 
+    VenuePoolsTuple   venue_pools;
+    VenueBooksTuple   venue_books;
+    TopStoragesStruct top_storages;
+    
+    static constexpr auto STORAGE_START   = StructTuple<VenuePoolsTuple, VenueBooksTuple, TopStoragesStruct>::OFFSETS[2];
+    static constexpr auto STORAGE_OFFSETS = TopStoragesLayout::OFFSETS;
+
     static constexpr uint64_t ALL_VENUES_MASK = (NUM_VENUES == 64) ? ~0ULL : ((1ULL << NUM_VENUES) - 1);
 
     static constexpr uint64_t ALL_P64_MASK = []() consteval
@@ -261,18 +249,17 @@ private:
         return STORAGE_START + STORAGE_OFFSETS[I] + std::meta::offset_of(std::meta::bases_of(^^Storage, std::meta::access_context::unchecked())[1]).bytes;
     });
 
-    VenuePoolsTuple venue_pools;
-    VenueBooksTuple venue_books;
-    TopStoragesStruct top_storages;
 
     template <std::size_t... Is>
     explicit CompositeBook(std::index_sequence<Is...>) noexcept
-        : venue_books{VenueBookAt<Is>(get<SharedPool<typename Specs...[Is]::Price>>(venue_pools))...}
+        : venue_books{VenueBook<Specs...[Is]>(
+            get<SharedPool<typename Specs...[Is]::Price>>(venue_pools),
+            get<Is>(top_storages))...}
     {
-        static_assert(std::meta::offset_of(^^CompositeBook::venue_books).bytes == BOOKS_START);
         static_assert(std::meta::offset_of(^^CompositeBook::top_storages).bytes == STORAGE_START);
-        static_assert(((VenueBookAt<Is>::TOP_OFFSET == VENUE_TOP_OFFSET<Is>) && ...));
     }
+
+
 
 public:
     using MergedTop = MaskedArray<TOP_SIZE, PriceT, QtyT, uint64_t>;

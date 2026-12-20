@@ -15,11 +15,11 @@
 template <typename ElemT, uint32_t CAPACITY, size_t ColIdx = 0>
 struct PoolColumn
 {
-    alignas(std::max(alignof(ElemT), alignof(uint32_t)))
-    std::byte storage[CAPACITY * sizeof(ElemT)];
+    alignas(std::max(alignof(ElemT), alignof(uint32_t))) std::byte storage[CAPACITY * sizeof(ElemT)];
 
     void construct(uint32_t idx, auto &&...args)
     {
+        [[assume(idx < CAPACITY)]];
         std::construct_at(
             static_cast<ElemT *>(static_cast<void *>(storage + idx * sizeof(ElemT))),
             std::forward<decltype(args)>(args)...
@@ -28,6 +28,7 @@ struct PoolColumn
 
     void destroy(uint32_t idx)
     {
+        [[assume(idx < CAPACITY)]];
         if constexpr (!std::is_trivially_destructible_v<ElemT>)
         {
             std::destroy_at(
@@ -38,13 +39,15 @@ struct PoolColumn
 
     auto &&get(this auto &&self, uint32_t idx)
     {
+        [[assume(idx < CAPACITY)]];
         return std::forward_like<decltype(self)>(
-            *reinterpret_cast<ElemT *>(const_cast<std::byte *>(self.storage + idx * sizeof(ElemT)))
+            *static_cast<ElemT *>(static_cast<void *>(const_cast<std::byte *>(self.storage + idx * sizeof(ElemT))))
         );
     }
 
     void construct_free(uint32_t idx, uint32_t next)
     {
+        [[assume(idx < CAPACITY)]];
         std::construct_at(
             static_cast<uint32_t *>(static_cast<void *>(storage + idx * sizeof(ElemT))),
             next
@@ -53,7 +56,8 @@ struct PoolColumn
 
     uint32_t read_free(uint32_t idx)
     {
-        return *reinterpret_cast<uint32_t *>(storage + idx * sizeof(ElemT));
+        [[assume(idx < CAPACITY)]];
+        return *static_cast<uint32_t *>(static_cast<void *>(storage + idx * sizeof(ElemT)));
     }
 };
 
@@ -81,9 +85,12 @@ struct BlockFreeList
     uint32_t alloc_block(auto &col0)
     {
         uint32_t b = free;
+        [[assume(b <= NUM_BLOCKS)]];
         if (b < NUM_BLOCKS) [[likely]]
         {
-            free = col0.read_free(b * BLOCK_STRIDE);
+            uint32_t next = col0.read_free(b * BLOCK_STRIDE);
+            [[assume(next <= NUM_BLOCKS)]];
+            free = next;
             return b;
         }
         [] [[noreturn, gnu::cold, gnu::noinline]] ()
@@ -94,6 +101,7 @@ struct BlockFreeList
 
     void free_block(auto &col0, uint32_t b)
     {
+        [[assume(b < NUM_BLOCKS && free <= NUM_BLOCKS)]];
         col0.construct_free(b * BLOCK_STRIDE, std::exchange(free, b));
     }
 };
@@ -128,6 +136,7 @@ public:
     uint32_t allocate(Args &&...args)
     {
         uint32_t idx = free_list_.alloc_block(col_);
+        [[assume(idx < CAPACITY)]];
         col_.construct(idx, std::forward<Args>(args)...);
         return idx;
     }
@@ -172,11 +181,13 @@ private:
 
     void destroy_row(uint32_t idx)
     {
+        [[assume(idx < CAPACITY && is_live(idx))]];
         template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
         {
             column<I>().destroy(idx);
         }
     }
+
 
 public:
     BlockPool()
@@ -202,14 +213,15 @@ public:
             }
         }
     }
-
     uint32_t allocate(uint32_t prev_idx, auto &&...vals)
         requires (sizeof...(vals) == sizeof...(ElemTs))
     {
+        [[assume(prev_idx == INVALID_IDX || (prev_idx < CAPACITY && is_live(prev_idx)))]];
         uint32_t idx = (prev_idx == INVALID_IDX || (prev_idx % BLOCK_SIZE) == BLOCK_SIZE - 1)
             ? (free_list_.alloc_block(column<0>()) * BLOCK_SIZE)
             : (prev_idx + 1);
 
+        [[assume(idx < CAPACITY && !is_live(idx))]];
         live_mask_[idx / BLOCK_SIZE] |= MaskT{1} << (idx % BLOCK_SIZE);
 
         template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
@@ -221,6 +233,7 @@ public:
 
     void deallocate(uint32_t idx)
     {
+        [[assume(idx < CAPACITY && is_live(idx))]];
         destroy_row(idx);
 
         uint32_t b = idx / BLOCK_SIZE;
@@ -235,11 +248,14 @@ public:
     template <size_t Col = 0>
     auto &&get(this auto &&self, uint32_t idx)
     {
+        [[assume(idx < CAPACITY && self.is_live(idx))]];
         return self.template column<Col>().get(idx);
     }
 
     bool is_live(uint32_t idx) const
     {
-        return live_mask_[idx / BLOCK_SIZE] & (MaskT{1} << (idx % BLOCK_SIZE));
+        [[assume(idx < CAPACITY)]];
+        return (live_mask_[idx / BLOCK_SIZE] & (MaskT{1} << (idx % BLOCK_SIZE))) != 0;
     }
+
 };

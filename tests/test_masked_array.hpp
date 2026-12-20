@@ -12,6 +12,7 @@ struct QuoteData32
 {
     uint32_t qty;
     bool operator==(const QuoteData32 &) const = default;
+    static QuoteData32 make(uint32_t seed) noexcept { return {seed}; }
 };
 
 struct QuoteData64
@@ -19,6 +20,7 @@ struct QuoteData64
     uint32_t qty;
     uint32_t order_count;
     bool operator==(const QuoteData64 &) const = default;
+    static QuoteData64 make(uint32_t seed) noexcept { return {seed, 1 + (seed % 9)}; }
 };
 
 struct LargeQuote24
@@ -27,6 +29,9 @@ struct LargeQuote24
     uint64_t implied_qty = 0;
     uint64_t order_count = 0;
     bool operator==(const LargeQuote24 &) const = default;
+    static LargeQuote24 make(uint32_t seed) noexcept { return {seed, seed * 2, 1 + (seed % 5)}; }
+    void mutate() noexcept { total_qty += 100; }
+    bool is_mutated(uint32_t seed) const noexcept { return total_qty == seed + 100; }
 };
 
 
@@ -63,52 +68,54 @@ struct TrackedOrderList
     }
 
     ~TrackedOrderList() noexcept { --live_objects; }
+    
+    bool operator==(const TrackedOrderList &) const = default;
+
+    static TrackedOrderList make(uint32_t seed)
+    {
+        return TrackedOrderList{static_cast<int>(seed), {seed, seed + 1, seed + 2}};
+    }
+    void mutate() { orders.push_back(999); }
+    bool is_mutated(uint32_t) const noexcept { return !orders.empty() && orders.back() == 999; }
+    bool is_default() const noexcept { return id == 0 && orders.empty(); }
+
 };
 
-template <uint32_t CAPACITY, typename PriceT, typename LevelData, typename Compare = std::less<>>
+template <bool USE_PTR, uint32_t CAPACITY, ColumnElem... ElemTs>
+struct TestArrayHolder
+{
+    MaskedArray<CAPACITY, ElemTs...> arr{};
+    auto &&get(this auto &&self) noexcept { return std::forward_like<decltype(self)>(self.arr); }
+};
+
+template <uint32_t CAPACITY, ColumnElem... ElemTs>
+struct TestArrayHolder<true, CAPACITY, ElemTs...>
+{
+    MaskedArrayStorage<CAPACITY, ElemTs...> storage{};
+    PtrMaskedArray<CAPACITY, ElemTs...> arr{storage};
+    auto &&get(this auto &&self) noexcept { return std::forward_like<decltype(self)>(self.arr); }
+};
+
+template <uint32_t CAPACITY, typename PriceT, typename LevelData, typename Compare = std::less<>, bool USE_PTR = false>
 void test_masked_array_suite(const char *label)
 {
-    MaskedArray<CAPACITY, PriceT, LevelData> arr;
+    TestArrayHolder<USE_PTR, CAPACITY, PriceT, LevelData> arr_holder;
+    auto &arr = arr_holder.get();
+
     std::array<std::optional<std::pair<PriceT, LevelData>>, CAPACITY> ref{};
     std::mt19937_64 rng(12345);
 
     auto make_val = [](uint32_t seed) -> std::pair<PriceT, LevelData>
     {
-        PriceT p = static_cast<PriceT>(1000 + seed);
-        if constexpr (std::is_same_v<LevelData, QuoteData32>)
-        {
-            return {p, QuoteData32{seed}};
-        }
-        else if constexpr (std::is_same_v<LevelData, QuoteData64>)
-        {
-            return {p, QuoteData64{seed, 1 + (seed % 9)}};
-        }
-        else if constexpr (std::is_same_v<LevelData, LargeQuote24>)
-        {
-            return {p, LargeQuote24{seed, seed * 2, 1 + (seed % 5)}};
-        }
-        else
-        {
-            return {p, TrackedOrderList{static_cast<int>(seed), {seed, seed + 1, seed + 2}}};
-        }
+        return {static_cast<PriceT>(1000 + seed), LevelData::make(seed)};
     };
 
-    auto eq_data = [](const LevelData &a, const LevelData &b) -> bool
-    {
-        if constexpr (std::is_same_v<LevelData, TrackedOrderList>)
-        {
-            return a.id == b.id && a.orders == b.orders;
-        }
-        else
-        {
-            return a == b;
-        }
-    };
     auto clear_ref = [&]()
     {
         for (auto &slot : ref)
             slot.reset();
     };
+
     auto verify = [&]()
     {
         uint64_t expected_mask = 0;
@@ -122,7 +129,7 @@ void test_masked_array_suite(const char *label)
                     std::println("FAIL [{}] key mismatch at slot {}", label, i);
                     assert(false);
                 }
-                if (!eq_data(arr.template get<1>(i), ref[i]->second))
+                if (!(arr.template get<1>(i) == ref[i]->second))
                 {
                     std::println("FAIL [{}] data mismatch at slot {}", label, i);
                     assert(false);
@@ -172,19 +179,11 @@ void test_masked_array_suite(const char *label)
         verify();
 
         // Verify get<1> returns mutable lvalue reference LevelData& for non-SIMD columns
-        if constexpr (!FastSimdElem<LevelData>)
+        if constexpr (requires(LevelData &d) { d.mutate(); })
         {
             arr.set(4, PriceT{777}, make_val(7).second);
-            if constexpr (std::is_same_v<LevelData, LargeQuote24>)
-            {
-                arr.template get<1>(4).total_qty += 100;
-                assert(arr.template get<1>(4).total_qty == 107);
-            }
-            else
-            {
-                arr.template get<1>(4).orders.push_back(999);
-                assert(arr.template get<1>(4).orders.back() == 999);
-            }
+            arr.template get<1>(4).mutate();
+            assert(arr.template get<1>(4).is_mutated(7));
         }
 
         arr.clear();
@@ -238,7 +237,7 @@ void test_masked_array_suite(const char *label)
         auto [empty_pos, empty_found] = arr.template find<0>(PriceT{100}, Compare{});
         assert(!empty_found && empty_pos == 0);
     }
-    
+
     // 3. scatter_from -> gather_to -> erase_mask across sparse 64-slot bucket
     {
         constexpr uint32_t N = 6;
@@ -248,7 +247,9 @@ void test_masked_array_suite(const char *label)
             arr.insert(i, p, std::move(d));
         }
 
-        MaskedArray<64, LevelData> bucket;
+        TestArrayHolder<USE_PTR, 64, LevelData> bucket_holder;
+        auto &bucket = bucket_holder.get();
+
         alignas(64) uint32_t dst_slots[16]{0, 7, 8, 31, 32, 63};
         uint64_t slot_bits = 0;
         for (uint32_t i = 0; i < N; ++i)
@@ -260,14 +261,14 @@ void test_masked_array_suite(const char *label)
         for (uint32_t i = 0; i < N; ++i)
         {
             auto expected = make_val(200 + i).second;
-            assert(eq_data(bucket.template get<0>(dst_slots[i]), expected));
-            if constexpr (std::is_same_v<LevelData, TrackedOrderList>)
-            {
-                assert(arr.template get<1>(i).orders.empty());
-            }
+            assert(bucket.template get<0>(dst_slots[i]) == expected);
+            if constexpr (requires(const LevelData &d) { d.is_moved_from(); })
+                assert(arr.template get<1>(i).is_moved_from());
         }
 
-        MaskedArray<CAPACITY, PriceT, LevelData> dst;
+        TestArrayHolder<USE_PTR, CAPACITY, PriceT, LevelData> dst_holder;
+        auto &dst = dst_holder.get();
+
         constexpr uint32_t DST_OFFSET = 3;
         bucket.template gather_to<0, 1>(dst, DST_OFFSET, slot_bits);
         assert(dst.active_mask == (((1ULL << N) - 1) << DST_OFFSET));
@@ -275,18 +276,15 @@ void test_masked_array_suite(const char *label)
         for (uint32_t i = 0; i < N; ++i)
         {
             auto expected = make_val(200 + i).second;
-            assert(eq_data(dst.template get<1>(DST_OFFSET + i), expected));
+            assert(dst.template get<1>(DST_OFFSET + i) == expected);
         }
 
         bucket.erase_mask(slot_bits);
         assert(bucket.is_empty());
-        if constexpr (std::is_same_v<LevelData, TrackedOrderList>)
+        if constexpr (requires(const LevelData &d) { d.is_default(); })
         {
             for (uint32_t i = 0; i < N; ++i)
-            {
-                assert(bucket.template get<0>(dst_slots[i]).id == 0);
-                assert(bucket.template get<0>(dst_slots[i]).orders.empty());
-            }
+                assert(bucket.template get<0>(dst_slots[i]).is_default());
         }
 
         arr.clear();
@@ -351,17 +349,26 @@ void test_masked_array_suite(const char *label)
     arr.clear();
     clear_ref();
     verify();
-    std::println("[PASS] {}", label);
+    std::println("[PASS] {} (USE_PTR={})", label, USE_PTR);
 }
 
+template <bool USE_PTR = false>
 void test_masked_array_general_suite()
 {
-    // 1. Move-only non-trivial type: insert, remove, scatter_from, gather_to, erase_mask
+    static_assert(sizeof(OffsetMaskedArray<16, 64, uint64_t, TrackedOrderList>) == 8);
+    static_assert(sizeof(PtrMaskedArray<16, uint64_t, TrackedOrderList>) == 16);
+    static_assert(sizeof(ExternalMaskedArray<16, 64, uint64_t, TrackedOrderList>) == 8);
+    static_assert(sizeof(ExternalMaskedArray<16, 0, uint64_t, TrackedOrderList>) == 16);
+
+
     assert(TrackedOrderList::live_objects == 0);
     {
-        MaskedArray<16, uint64_t, TrackedOrderList> src;
-        MaskedArray<64, TrackedOrderList> bucket;
-        MaskedArray<16, uint64_t, TrackedOrderList> dst;
+        TestArrayHolder<USE_PTR, 16, uint64_t, TrackedOrderList> src_h;
+        TestArrayHolder<USE_PTR, 64, TrackedOrderList> bucket_h;
+        TestArrayHolder<USE_PTR, 16, uint64_t, TrackedOrderList> dst_h;
+        auto &src = src_h.get();
+        auto &bucket = bucket_h.get();
+        auto &dst = dst_h.get();
 
         // Every column slot is default-initialized (16 + 64 + 16 = 96 live instances)
         assert(TrackedOrderList::live_objects == 96);
@@ -372,54 +379,56 @@ void test_masked_array_general_suite()
         src.insert(1, 1002ULL, TrackedOrderList{4, {40, 41}});
 
         assert(src.count() == 4);
-        assert(src.get<1>(1).id == 4 && src.get<1>(1).orders.size() == 2);
-        assert(src.get<1>(2).id == 2 && src.get<1>(2).orders.size() == 3);
+        assert(src.template get<1>(1).id == 4 && src.template get<1>(1).orders.size() == 2);
+        assert(src.template get<1>(2).id == 2 && src.template get<1>(2).orders.size() == 3);
 
         // Scatter 2 levels (indices 1 and 2) into sparse bucket slots 5 and 19
         alignas(64) uint32_t slots[16]{5, 19};
         uint64_t slot_bits = (1ULL << 5) | (1ULL << 19);
-        bucket.scatter_from<1, 0>(src, 1, 2, _mm512_load_si512(slots), slot_bits);
+        bucket.template scatter_from<1, 0>(src, 1, 2, _mm512_load_si512(slots), slot_bits);
 
         assert(bucket.count() == 2);
-        assert(bucket.get<0>(5).id == 4 && bucket.get<0>(5).orders.size() == 2);
-        assert(bucket.get<0>(19).id == 2 && bucket.get<0>(19).orders.size() == 3);
+        assert(bucket.template get<0>(5).id == 4 && bucket.template get<0>(5).orders.size() == 2);
+        assert(bucket.template get<0>(19).id == 2 && bucket.template get<0>(19).orders.size() == 3);
 
         // Moved-from slots in src should have empty vectors
-        assert(src.get<1>(1).orders.empty());
-        assert(src.get<1>(2).orders.empty());
+        assert(src.template get<1>(1).orders.empty());
+        assert(src.template get<1>(2).orders.empty());
 
         // Gather from sparse bucket slots into dst at offset 1
         dst.insert(0, 999ULL, TrackedOrderList{9, {99}});
-        bucket.gather_to<0, 1>(dst, 1, slot_bits);
+        bucket.template gather_to<0, 1>(dst, 1, slot_bits);
         bucket.erase_mask(slot_bits);
 
         assert(bucket.is_empty());
-        assert(bucket.get<0>(5).id == 0 && bucket.get<0>(5).orders.empty());
-        assert(bucket.get<0>(19).id == 0 && bucket.get<0>(19).orders.empty());
+        assert(bucket.template get<0>(5).id == 0 && bucket.template get<0>(5).orders.empty());
+        assert(bucket.template get<0>(19).id == 0 && bucket.template get<0>(19).orders.empty());
 
         assert(dst.count() == 3);
-        assert(dst.get<1>(0).id == 9);
-        assert(dst.get<1>(1).id == 4 && dst.get<1>(1).orders.size() == 2);
-        assert(dst.get<1>(2).id == 2 && dst.get<1>(2).orders.size() == 3);
+        assert(dst.template get<1>(0).id == 9);
+        assert(dst.template get<1>(1).id == 4 && dst.template get<1>(1).orders.size() == 2);
+        assert(dst.template get<1>(2).id == 2 && dst.template get<1>(2).orders.size() == 3);
 
         // remove shifts remaining elements and resets vacated tail slot
         dst.remove(1);
         assert(dst.count() == 2);
-        assert(dst.get<1>(1).id == 2 && dst.get<1>(1).orders.size() == 3);
-        assert(dst.get<1>(2).id == 0 && dst.get<1>(2).orders.empty());
+        assert(dst.template get<1>(1).id == 2 && dst.template get<1>(1).orders.size() == 3);
+        assert(dst.template get<1>(2).id == 0 && dst.template get<1>(2).orders.empty());
 
         dst.clear();
         assert(dst.is_empty());
     }
     assert(TrackedOrderList::live_objects == 0);
-    std::println("[PASS] test_masked_array_general_suite");
+    std::println("[PASS] test_masked_array_general_suite (USE_PTR={})", USE_PTR);
 }
 
+template <bool USE_PTR = false>
 void test_masked_array_for_each()
 {
     // 1. Mixed-width RegElem SIMD path (8B + 4B -> MAX_BATCH_LANES = 8 across 64 slots)
     {
-        MaskedArray<64, uint64_t, uint32_t> arr;
+        TestArrayHolder<USE_PTR, 64, uint64_t, uint32_t> arr_h;
+        auto &arr = arr_h.get();
 
         // Empty array invokes callback zero times
         size_t calls = 0;
@@ -467,7 +476,7 @@ void test_masked_array_for_each()
             return idx < 21;
         });
         assert((visited == std::vector<Seen>{
-            {0, 1000, 0,},
+            {0, 1000, 0},
             {3, 1003, 30},
             {8, 1008, 80},
             {15, 1015, 150},
@@ -478,7 +487,8 @@ void test_masked_array_for_each()
 
     // 2. Uniform 4B RegElem SIMD path (4B + 4B -> MAX_BATCH_LANES = 16 across 64 slots)
     {
-        MaskedArray<64, uint32_t, uint32_t> arr;
+        TestArrayHolder<USE_PTR, 64, uint32_t, uint32_t> arr_h;
+        auto &arr = arr_h.get();
         for (uint32_t s = 0; s < 64; s += 3)
         {
             arr.set(s, s + 1, (s + 1) * 100);
@@ -507,7 +517,8 @@ void test_masked_array_for_each()
             uint32_t tag     = 0;
         };
 
-        MaskedArray<16, SmallMeta> arr;
+        TestArrayHolder<USE_PTR, 16, SmallMeta> arr_h;
+        auto &arr = arr_h.get();
         arr.set(2, SmallMeta{1, 10});
         arr.set(5, SmallMeta{2, 20});
         arr.set(11, SmallMeta{3, 30});
@@ -523,28 +534,33 @@ void test_masked_array_for_each()
         assert((seen_idx == std::vector<uint32_t>{2, 5, 11}));
     }
 
-    std::println("[PASS] test_masked_array_for_each");
+    std::println("[PASS] test_masked_array_for_each (USE_PTR={})", USE_PTR);
 }
 
 void test_masked_array()
 {
-    test_masked_array_suite<24, uint64_t, QuoteData64, std::less<>>("MaskedArray<24, uint64_t, QuoteData64, std::less<>>");
-    test_masked_array_suite<24, uint64_t, QuoteData64, std::greater<>>("MaskedArray<24, uint64_t, QuoteData64, std::greater<>>");
-    test_masked_array_suite<32, uint32_t, QuoteData32, std::less<>>("MaskedArray<32, uint32_t, QuoteData32, std::less<>>");
-    test_masked_array_suite<32, uint32_t, QuoteData32, std::greater<>>("MaskedArray<32, uint32_t, QuoteData32, std::greater<>>");
-    test_masked_array_suite<64, uint64_t, QuoteData64, std::less<>>("MaskedArray<64, uint64_t, QuoteData64, std::less<>>");
-    test_masked_array_suite<64, uint64_t, QuoteData64, std::greater<>>("MaskedArray<64, uint64_t, QuoteData64, std::greater<>>");
-    test_masked_array_suite<24, uint64_t, LargeQuote24, std::less<>>("MaskedArray<24, uint64_t, LargeQuote24, std::less<>>");
-    test_masked_array_suite<24, uint64_t, LargeQuote24, std::greater<>>("MaskedArray<24, uint64_t, LargeQuote24, std::greater<>>");
+    auto check_no_leaks = []() { assert(TrackedOrderList::live_objects == 0); };
 
-    assert(TrackedOrderList::live_objects == 0);
-    test_masked_array_suite<24, uint64_t, TrackedOrderList, std::less<>>("MaskedArray<24, uint64_t, TrackedOrderList, std::less<>>");
-    test_masked_array_suite<24, uint64_t, TrackedOrderList, std::greater<>>("MaskedArray<24, uint64_t, TrackedOrderList, std::greater<>>");
-    test_masked_array_suite<64, uint64_t, TrackedOrderList, std::less<>>("MaskedArray<64, uint64_t, TrackedOrderList, std::less<>>");
-    test_masked_array_suite<64, uint64_t, TrackedOrderList, std::greater<>>("MaskedArray<64, uint64_t, TrackedOrderList, std::greater<>>");
-    assert(TrackedOrderList::live_objects == 0);
-    
-    test_masked_array_general_suite();
+    template for (constexpr bool USE_PTR : {false, true})
+    {
+        test_masked_array_suite<24, uint64_t, QuoteData64, std::less<>, USE_PTR>("MaskedArray<24, uint64_t, QuoteData64, std::less<>>");
+        test_masked_array_suite<24, uint64_t, QuoteData64, std::greater<>, USE_PTR>("MaskedArray<24, uint64_t, QuoteData64, std::greater<>>");
+        test_masked_array_suite<32, uint32_t, QuoteData32, std::less<>, USE_PTR>("MaskedArray<32, uint32_t, QuoteData32, std::less<>>");
+        test_masked_array_suite<32, uint32_t, QuoteData32, std::greater<>, USE_PTR>("MaskedArray<32, uint32_t, QuoteData32, std::greater<>>");
+        test_masked_array_suite<64, uint64_t, QuoteData64, std::less<>, USE_PTR>("MaskedArray<64, uint64_t, QuoteData64, std::less<>>");
+        test_masked_array_suite<64, uint64_t, QuoteData64, std::greater<>, USE_PTR>("MaskedArray<64, uint64_t, QuoteData64, std::greater<>>");
+        test_masked_array_suite<24, uint64_t, LargeQuote24, std::less<>, USE_PTR>("MaskedArray<24, uint64_t, LargeQuote24, std::less<>>");
+        test_masked_array_suite<24, uint64_t, LargeQuote24, std::greater<>, USE_PTR>("MaskedArray<24, uint64_t, LargeQuote24, std::greater<>>");
 
-    test_masked_array_for_each();
+        check_no_leaks();
+        test_masked_array_suite<24, uint64_t, TrackedOrderList, std::less<>, USE_PTR>("MaskedArray<24, uint64_t, TrackedOrderList, std::less<>>");
+        test_masked_array_suite<24, uint64_t, TrackedOrderList, std::greater<>, USE_PTR>("MaskedArray<24, uint64_t, TrackedOrderList, std::greater<>>");
+        test_masked_array_suite<64, uint64_t, TrackedOrderList, std::less<>, USE_PTR>("MaskedArray<64, uint64_t, TrackedOrderList, std::less<>>");
+        test_masked_array_suite<64, uint64_t, TrackedOrderList, std::greater<>, USE_PTR>("MaskedArray<64, uint64_t, TrackedOrderList, std::greater<>>");
+        check_no_leaks();
+
+        test_masked_array_general_suite<USE_PTR>();
+        test_masked_array_for_each<USE_PTR>();
+    }
 }
+

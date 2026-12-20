@@ -8,7 +8,7 @@ template <
     std::unsigned_integral PriceT,
     uint32_t TOP_CAPACITY = 32,
     uint32_t MAX_BUCKETS = 1024,
-    uint32_t MAX_SPILL = std::min(column_batch_lanes<PriceT>(), column_batch_lanes<uint64_t>()),
+    uint32_t MAX_SPILL = MaskedArrayStorage<TOP_CAPACITY, PriceT, uint64_t>::MAX_BATCH_LANES,
     uint32_t REFILL_THRESHOLD = (TOP_CAPACITY > MAX_SPILL + 2) ? (TOP_CAPACITY - MAX_SPILL - 2) : 0>
 class Level2BookBuilder
 {

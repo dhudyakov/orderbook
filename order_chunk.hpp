@@ -23,50 +23,60 @@ struct alignas(64) OrderChunk
     uint32_t prev = INVALID_IDX;
     uint32_t next = INVALID_IDX;
 
+    bool is_empty() const
+    {
+        return orders.is_empty();
+    }
+
     bool can_append() const
     {
+        if constexpr (CHUNK_CAP < 64)
+            [[assume((orders.active_mask >> CHUNK_CAP) == 0)]];
         return orders.active_mask < (1ULL << (CHUNK_CAP - 1));
     }
 
     uint32_t append(auto &&...cols)
         requires(sizeof...(cols) == sizeof...(ColTs))
     {
+        [[assume(can_append())]];
         uint32_t slot = 64u - std::countl_zero(orders.active_mask);
-        [[assume(slot < CHUNK_CAP)]];
+        [[assume(slot < CHUNK_CAP && !orders.contains(slot))]];
         orders.set(slot, std::forward<decltype(cols)>(cols)...);
         return slot;
     }
 
     void erase(uint32_t slot)
     {
+        [[assume(slot < CHUNK_CAP && orders.contains(slot))]];
         orders.erase(slot);
-    }
-
-    bool is_empty() const
-    {
-        return orders.is_empty();
     }
 
     uint32_t front_slot() const
     {
-        return std::countr_zero(orders.active_mask);
+        [[assume(!is_empty())]];
+        uint32_t slot = std::countr_zero(orders.active_mask);
+        [[assume(slot < CHUNK_CAP && orders.contains(slot))]];
+        return slot;
     }
 
     template <size_t Col = 0>
     decltype(auto) get(this auto &&self, uint32_t slot)
     {
+        [[assume(slot < CHUNK_CAP && self.orders.contains(slot))]];
         return self.orders.template get<Col>(slot);
     }
 
     template <size_t Col = 0>
     void set(uint32_t slot, auto &&val)
     {
+        [[assume(slot < CHUNK_CAP && orders.contains(slot))]];
         orders.template column<Col>().set(slot, std::forward<decltype(val)>(val));
     }
 
     template <size_t Col = 0>
     decltype(auto) front(this auto &&self)
     {
+        [[assume(!self.is_empty())]];
         return self.template get<Col>(self.front_slot());
     }
 
@@ -125,25 +135,35 @@ struct Level3Queue
     constexpr bool empty() const { return head == INVALID_IDX; }
     constexpr bool operator==(const Level3Queue &) const = default;
 
+    constexpr bool is_valid_state() const noexcept
+    {
+        return (head == INVALID_IDX) == (tail == INVALID_IDX);
+    }
+
     uint32_t push_back(auto &pool, uint32_t idx)
     {
+        [[assume(is_valid_state() && idx != INVALID_IDX && idx != head && idx != tail)]];
         pool[idx].prev = tail;
         pool[idx].next = INVALID_IDX;
         (tail != INVALID_IDX ? pool[tail].next : head) = idx;
         tail = idx;
+        [[assume(!empty() && is_valid_state())]];
         return idx;
     }
 
     bool unlink(auto &pool, std::decay_t<decltype(pool)>::value_type &chunk)
     {
+        [[assume(!empty() && is_valid_state())]];
         auto [prev, next] = std::pair{chunk.prev, chunk.next};
         (prev != INVALID_IDX ? pool[prev].next : head) = next;
         (next != INVALID_IDX ? pool[next].prev : tail) = prev;
+        [[assume(is_valid_state())]];
         return head == INVALID_IDX;
     }
 
     void for_each_chunk(this auto &&self, auto &chunks, auto &&fn)
     {
+        [[assume(self.is_valid_state())]];
         for (uint32_t c = self.head; c != INVALID_IDX;)
         {
             auto &chunk   = chunks[c];

@@ -13,6 +13,7 @@
 #include <meta>
 
 #include "avx512_ops.hpp"
+#include "meta_helpers.hpp"
 
 struct BitRange
 {
@@ -53,11 +54,13 @@ struct MaskedColumn
 
     auto &&get(this auto &&self, uint32_t idx)
     {
+        [[assume(idx < CAPACITY)]];
         return std::forward_like<decltype(self)>(self.elems[idx]);
     }
 
     void set(uint32_t idx, auto &&val)
     {
+        [[assume(idx < CAPACITY)]];
         elems[idx] = std::forward<decltype(val)>(val);
     }
 
@@ -99,20 +102,19 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
 
     ElemT get(uint32_t idx) const noexcept
     {
+        [[assume(idx < CAPACITY)]];
         return std::bit_cast<ElemT>(Tr::get_lane(regs[idx / LANES], idx % LANES));
     }
 
     void set(uint32_t idx, ElemT val) noexcept
     {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wuninitialized"
-#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+        [[assume(idx < CAPACITY)]];
         regs[idx / LANES] = Tr::set_lane(regs[idx / LANES], idx % LANES, to_bits(val));
-#pragma GCC diagnostic pop
     }
 
     void insert(uint32_t pos, uint32_t count, ElemT val) noexcept
     {
+        [[assume(pos <= count && count < CAPACITY)]];
         uint32_t target_reg = pos / LANES;
         uint32_t last_reg = count / LANES;
         [[assume(target_reg <= last_reg && last_reg < NUM_REGS)]];
@@ -124,18 +126,15 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
 
         uint32_t lane = pos % LANES;
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wuninitialized"
-#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
         regs[target_reg] = Tr::set_lane(
             Tr::alignr_right1(regs[target_reg], UINT64_MAX << (lane + 1), regs[target_reg]),
             lane,
             to_bits(val));
-#pragma GCC diagnostic pop
     }
 
     void remove(uint32_t pos, uint32_t count) noexcept
     {
+        [[assume(pos < count && count <= CAPACITY)]];
         uint32_t target_reg = pos / LANES;
         uint32_t last_reg = (count - 1) / LANES;
         [[assume(target_reg <= last_reg && last_reg < NUM_REGS)]];
@@ -151,54 +150,50 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
     }
 };
 
+
 template <typename Seq, uint32_t CAPACITY, ColumnElem... ElemTs>
 struct MaskedStorage;
 
-template <size_t... Is, uint32_t CAPACITY, ColumnElem... ElemTs>
-struct MaskedStorage<std::index_sequence<Is...>, CAPACITY, ElemTs...>
-    : MaskedColumn<ElemTs, CAPACITY, Is>...
+template <size_t... Is, uint32_t CAP, ColumnElem... ElemTs>
+    requires (CAP > 0 && CAP <= 64 && sizeof...(ElemTs) >= 1)
+struct MaskedStorage<std::index_sequence<Is...>, CAP, ElemTs...>
+    : MaskedColumn<ElemTs, CAP, Is>...
 {
+    static constexpr uint32_t MAX_BATCH_LANES = std::min({(FastSimdElem<ElemTs> ? uint32_t{64 / sizeof(ElemTs)} : 64U)...});
 };
 
 template <uint32_t CAPACITY, ColumnElem... ElemTs>
 using MaskedArrayStorage = MaskedStorage<std::make_index_sequence<sizeof...(ElemTs)>, CAPACITY, ElemTs...>;
 
-template <ColumnElem T>
-consteval uint32_t column_batch_lanes()
-{
-    if constexpr (FastSimdElem<T>)
-    {
-        return 64 / sizeof(T);
-    }
-    else
-    {
-        return 64;
-    }
-}
 
-template <uint32_t CAPACITY, ptrdiff_t STORAGE_OFFSET, ColumnElem... ElemTs>
-    requires(CAPACITY > 0 && CAPACITY <= 64 && sizeof...(ElemTs) >= 1)
-struct OffsetMaskedArray
+template <typename Locator, uint32_t CAPACITY, ColumnElem... ElemTs>
+    requires (CAPACITY > 0 && CAPACITY <= 64 && sizeof...(ElemTs) >= 1)
+struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, ElemTs...>>
 {
     using Storage = MaskedArrayStorage<CAPACITY, ElemTs...>;
-    using Self = OffsetMaskedArray;
+    using Base    = typename Locator::template Type<Storage>;
 
     uint64_t active_mask = 0;
 
-    static constexpr ptrdiff_t OFFSET = STORAGE_OFFSET;
-    static constexpr uint32_t MAX_BATCH_LANES = std::min({column_batch_lanes<ElemTs>()...});
+    BasicMaskedArray() requires std::default_initializable<Base> = default;
+
+    template <typename... Args>
+        requires (sizeof...(Args) >= 1 && std::constructible_from<Base, Args...>)
+    explicit BasicMaskedArray(Args &&...args) noexcept(std::is_nothrow_constructible_v<Base, Args...>)
+        : Base(std::forward<Args>(args)...)
+    {
+    }
+
+    static constexpr uint32_t MAX_BATCH_LANES = Storage::MAX_BATCH_LANES;
+
 
     template <size_t Col = 0>
     constexpr auto &&column(this auto &&self) noexcept
     {
-        using Base = MaskedColumn<ElemTs...[Col], CAPACITY, Col>;
-        const OffsetMaskedArray &base = self;
-        auto *raw = std::assume_aligned<64>(
-            const_cast<std::byte *>(static_cast<const std::byte *>(static_cast<const void*>(&base))) + STORAGE_OFFSET);
-        return std::forward_like<decltype(self)>(
-            static_cast<Base &>(*std::start_lifetime_as<Storage>(raw)));
+        using ColBase = MaskedColumn<ElemTs...[Col], CAPACITY, Col>;
+        auto &&s = self.resolve();
+        return std::forward_like<decltype(self)>(const_cast<ColBase &>(static_cast<const ColBase &>(s)));
     }
-
 
     template <size_t Col = 0>
     decltype(auto) top(this auto &&self)
@@ -210,6 +205,7 @@ struct OffsetMaskedArray
     template <size_t Col = 0>
     decltype(auto) get(this auto &&self, uint32_t idx)
     {
+        [[assume(idx < CAPACITY && self.contains(idx))]];
         return self.template column<Col>().get(idx);
     }
 
@@ -222,6 +218,7 @@ struct OffsetMaskedArray
         requires(sizeof...(Args) == sizeof...(ElemTs))
     void set(uint32_t idx, Args &&...vals)
     {
+        [[assume(idx < CAPACITY)]];
         template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
         {
             column<I>().set(idx, std::forward<Args...[I]>(vals...[I]));
@@ -231,11 +228,21 @@ struct OffsetMaskedArray
 
     constexpr void erase(uint32_t idx)
     {
+        [[assume(idx < CAPACITY)]];
         erase_mask(1ULL << idx);
     }
 
+    constexpr void erase_mask(uint64_t mask)
+    {
+        if constexpr (CAPACITY < 64)
+            [[assume((mask >> CAPACITY) == 0)]];
+        active_mask &= ~mask;
+    }
+
+
     uint64_t lowest_n_mask(uint32_t n) const
     {
+        [[assume(n <= count())]];
         return _pdep_u64(_bzhi_u64(UINT64_MAX, n), active_mask);
     }
 
@@ -277,12 +284,9 @@ struct OffsetMaskedArray
                 return {pos, eq != 0};
             }
         }
+        if constexpr (CAPACITY < 64)
+            [[assume((active_mask >> CAPACITY) == 0)]];
         return {64u - std::countl_zero(active_mask), false}; 
-    }
-
-    constexpr void erase_mask(uint64_t mask)
-    {
-        active_mask &= ~mask;
     }
 
     template <typename... Args>
@@ -304,6 +308,7 @@ struct OffsetMaskedArray
     template <size_t Col = 0, std::invocable<ElemTs... [Col] &> Fn>
     void update(uint32_t slot, Fn &&fn)
     {
+        [[assume(slot < CAPACITY && contains(slot))]];
         if constexpr (FastSimdElem<ElemTs...[Col]>)
         {
             auto cur = get<Col>(slot);
@@ -321,7 +326,7 @@ struct OffsetMaskedArray
         [[assume(pos < CAPACITY)]];
         uint64_t bit = 1ULL << pos;
         uint32_t count = 64u - std::countl_zero(active_mask | bit);
-        [[assume(count < CAPACITY)]];
+        [[assume(count <= CAPACITY)]];
 
         template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
         {
@@ -449,16 +454,20 @@ struct OffsetMaskedArray
     }
 
     // Sparse this.column<SrcCol>[take_mask] -> contiguous dst.column<DstCol>[dst_offset ...]
-    template <size_t SrcCol = 0, size_t DstCol = 0, uint32_t DstCap, ptrdiff_t DstOff, ColumnElem... DstTs>
-    void gather_to(this auto &&self, OffsetMaskedArray<DstCap, DstOff, DstTs...> &dst, uint32_t dst_offset, uint64_t take_mask)
+    template <size_t SrcCol = 0, size_t DstCol = 0, typename DstLoc, uint32_t DstCap, ColumnElem... DstTs>
+    void gather_to(this auto &&self, BasicMaskedArray<DstLoc, DstCap, DstTs...> &dst, uint32_t dst_offset, uint64_t take_mask)
     {
         if (!take_mask)
             return;
 
+        [[assume((take_mask & ~self.active_mask) == 0)]];
         uint32_t cnt = std::popcount(take_mask);
+        [[assume(dst_offset + cnt <= DstCap)]];
+
 
         if constexpr (FastSimdElem<ElemTs...[SrcCol]> && FastSimdElem<DstTs...[DstCol]>)
         {
+            [[assume(cnt <= MAX_BATCH_LANES)]];
             alignas(64) static constexpr uint8_t OFFSETS[64] = 
             {
                 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -494,14 +503,20 @@ struct OffsetMaskedArray
 
     
     // Contiguous src.column<SrcCol>[src_offset .. src_offset + count - 1] -> sparse this.column<DstCol>[vidx32[i]]
-    template <size_t SrcCol = 0, size_t DstCol = 0, uint32_t SrcCap, ptrdiff_t SrcOff, ColumnElem... SrcTs>
-    void scatter_from(OffsetMaskedArray<SrcCap, SrcOff, SrcTs...> &src, uint32_t src_offset, uint32_t count, __m512i vidx32, uint64_t slot_bits)
+    template <size_t SrcCol = 0, size_t DstCol = 0, typename SrcLoc, uint32_t SrcCap, ColumnElem... SrcTs>
+    void scatter_from(BasicMaskedArray<SrcLoc, SrcCap, SrcTs...> &src, uint32_t src_offset, uint32_t count, __m512i vidx32, uint64_t slot_bits)
     {
         if (!count)
             return;
 
+        [[assume(src_offset + count <= SrcCap)]];
+        [[assume((uint32_t)std::popcount(slot_bits) == count)]];
+        if constexpr (CAPACITY < 64)
+            [[assume((slot_bits >> CAPACITY) == 0)]];
+
         if constexpr (FastSimdElem<SrcTs...[SrcCol]> && FastSimdElem<ElemTs...[DstCol]>)
         {
+            [[assume(count <= MAX_BATCH_LANES)]];
             using ElemT = ElemTs...[DstCol];
             using Ops = RegTraits<ElemT>;
             auto lane_mask = _bzhi_u32(UINT32_MAX, count);
@@ -524,95 +539,112 @@ struct OffsetMaskedArray
     }
 };
 
-consteval std::string member_name(unsigned idx)
-{
-    char buf[16] = {'m'};
-    auto [ptr, _] = std::to_chars(buf + 1, buf + sizeof(buf), idx);
-    return std::string(buf, ptr);
-}
 
-template <typename... Ts>
-struct StructTuple
+struct EmbeddedStorage
 {
-    struct Type;
-    consteval
+    template <typename S>
+    struct Type
     {
-        unsigned i = 0;
-        std::meta::define_aggregate(^^Type, {
-            std::meta::data_member_spec(^^Ts, {.name = member_name(i++), .alignment = {}, .bit_width = {}, .no_unique_address = false})...
+        using Storage = S;
+        Storage storage;
+        auto &&resolve(this auto &&self) noexcept { return std::forward_like<decltype(self)>(self.storage); }
+    };
+};
+
+struct StoragePtr
+{
+    template <typename S>
+    struct Type
+    {
+        using Storage = S;
+        Storage *ptr = nullptr;
+
+        Type() = default;
+        constexpr explicit Type(Storage &s) noexcept : ptr(&s) {}
+        constexpr explicit Type(Storage *p) noexcept : ptr(p) {}
+
+        auto &&resolve(this auto &&self) noexcept { return std::forward_like<decltype(self)>(*self.ptr); }
+    };
+};
+
+
+template <ptrdiff_t OFFSET_VAL>
+struct StorageOffset
+{
+    static constexpr ptrdiff_t OFFSET = OFFSET_VAL;
+
+    template <typename S>
+    struct Type
+    {
+        using Storage = S;
+        static constexpr ptrdiff_t OFFSET = OFFSET_VAL;
+
+        auto &&resolve(this auto &&self) noexcept
+        {
+            auto *raw = std::assume_aligned<64>(
+                const_cast<std::byte *>(static_cast<const std::byte *>(static_cast<const void *>(&self))) + OFFSET);
+            return std::forward_like<decltype(self)>(*std::start_lifetime_as<Storage>(raw));
+        }
+    };
+};
+
+
+template <typename Spec, typename... TailMembers>
+    requires (sizeof...(TailMembers) >= 1)
+struct rebind_offset
+{
+    static consteval std::meta::info rebind(std::meta::info info, ptrdiff_t val)
+    {
+        return map_template_args(info, [val](std::meta::info tmpl, auto args) -> std::optional<std::meta::info>
+        {
+            if (tmpl != ^^StorageOffset)
+                return std::nullopt;
+            args[0] = std::meta::reflect_constant(val);
+            return std::meta::substitute(tmpl, args);
         });
     }
 
-    static constexpr auto OFFSETS = []() consteval
-    {
-        auto members = std::meta::nonstatic_data_members_of(^^Type, std::meta::access_context::unchecked());
-        std::array<size_t, sizeof...(Ts)> offsets{};
-        for (size_t i = 0; i < sizeof...(Ts); ++i)
-            offsets[i] = std::meta::offset_of(members[i]).bytes;
-        return offsets;
-    }();
+    using DummyOffset = typename [: rebind(^^Spec, std::numeric_limits<ptrdiff_t>::min()) :];
+    using type = typename [: rebind(^^Spec, StructTuple<DummyOffset, TailMembers...>::OFFSETS.back()) :];
 };
 
-template <typename... Ts>
-struct PackedStruct : StructTuple<Ts...>::Type {};
+template <typename Spec, typename... TailMembers>
+using rebind_offset_t = typename rebind_offset<Spec, TailMembers...>::type;
 
-template <size_t I, typename... Ts>
-constexpr auto &&get(PackedStruct<Ts...> &s) noexcept
-{
-    constexpr auto mem = std::meta::nonstatic_data_members_of(
-        ^^typename StructTuple<Ts...>::Type, std::meta::access_context::unchecked())[I];
-    return s.[:mem:];
-}
-
-template <size_t I, typename... Ts>
-constexpr auto &&get(const PackedStruct<Ts...> &s) noexcept
-{
-    constexpr auto mem = std::meta::nonstatic_data_members_of(
-        ^^typename StructTuple<Ts...>::Type, std::meta::access_context::unchecked())[I];
-    return s.[:mem:];
-}
-
-template <typename T, typename... Ts>
-constexpr auto &&get(PackedStruct<Ts...> &s) noexcept
-{
-    constexpr size_t IDX = []() consteval
-    {
-        std::array matches{std::same_as<T, Ts>...};
-        return std::distance(matches.begin(), std::ranges::find(matches, true));
-    }();
-    return get<IDX>(s);
-}
-
-template <size_t OFFSET_IDX, typename Spec, typename... TailMembers>
-    requires (sizeof...(TailMembers) >= 1)
-struct RebindOffset
-{
-    static consteval std::meta::info rebind(ptrdiff_t val)
-    {
-        auto args = std::meta::template_arguments_of(^^Spec);
-        args[OFFSET_IDX] = std::meta::reflect_constant(val);
-        return std::meta::substitute(std::meta::template_of(^^Spec), args);
-    }
-
-    using ZeroOffset = typename [: rebind(0) :];
-    using type = typename [: rebind(StructTuple<ZeroOffset, TailMembers...>::OFFSETS.back()) :];
-};
-
-template <size_t OFFSET_IDX, typename Spec, typename... TailMembers>
-using BoundStorageType = typename RebindOffset<OFFSET_IDX, Spec, TailMembers...>::type;
 
 consteval bool has_valid_storage_offset(std::meta::info array_member, std::meta::info storage_member)
 {
-    auto expected = std::meta::extract<ptrdiff_t>(std::meta::template_arguments_of(std::meta::type_of(array_member))[1]);
-    return std::meta::offset_of(array_member).bytes + expected == std::meta::offset_of(storage_member).bytes;
+    auto top_class = std::meta::parent_of(storage_member);
+    auto arr_off   = field_offset(top_class, array_member);
+    auto stg_off   = field_offset(top_class, storage_member);
+    if (!arr_off || !stg_off)
+        return false;
+
+    bool valid = false;
+    map_template_args(std::meta::type_of(array_member), [&](std::meta::info tmpl, auto args) -> std::optional<std::meta::info>
+    {
+        if (tmpl != ^^StorageOffset)
+            return std::nullopt;
+        valid = (*arr_off + std::meta::extract<ptrdiff_t>(args[0]) == *stg_off);
+        return std::meta::substitute(tmpl, args);
+    });
+    return valid;
 }
 
+
+
 template <uint32_t CAPACITY, ColumnElem... ElemTs>
-    requires(CAPACITY > 0 && CAPACITY <= 64 && sizeof...(ElemTs) >= 1)
-struct MaskedArray : BoundStorageType<
-    1,
-    OffsetMaskedArray<CAPACITY, 0, ElemTs...>,
-    MaskedArrayStorage<CAPACITY, ElemTs...>>
-{
-    MaskedArrayStorage<CAPACITY, ElemTs...> storage;
-};
+using MaskedArray = BasicMaskedArray<EmbeddedStorage, CAPACITY, ElemTs...>;
+
+template <uint32_t CAPACITY, ColumnElem... ElemTs>
+using PtrMaskedArray = BasicMaskedArray<StoragePtr, CAPACITY, ElemTs...>;
+
+template <uint32_t CAPACITY, ptrdiff_t OFFSET, ColumnElem... ElemTs>
+using OffsetMaskedArray = BasicMaskedArray<StorageOffset<OFFSET>, CAPACITY, ElemTs...>;
+
+template <uint32_t CAPACITY, ptrdiff_t OFFSET, ColumnElem... ElemTs>
+using ExternalMaskedArray = std::conditional_t<
+    OFFSET == 0,
+    PtrMaskedArray<CAPACITY, ElemTs...>,
+    OffsetMaskedArray<CAPACITY, OFFSET, ElemTs...>>;
+

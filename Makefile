@@ -32,6 +32,14 @@ clean:
 run: all
 	$(SDE) -gnr -- $(TARGET)
 
+san: BUILD_DIR := /tmp/lob_build_san
+san: CXXFLAGS += $(SAN_FLAGS)
+san: all
+
+run-san: BUILD_DIR := /tmp/lob_build_san
+run-san: CXXFLAGS += $(SAN_FLAGS)
+run-san: run
+
 -include $(DEPS)
 
-.PHONY: all clean run
+.PHONY: all clean run san run-san

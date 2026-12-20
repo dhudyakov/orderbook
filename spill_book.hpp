@@ -12,23 +12,19 @@
 #include "block_heap.hpp"
 #include "hash_map.hpp"
 
+#include <cassert>
+#include <cstring>
 template <FastSimdElem PriceT, ColumnElem LevelData>
 struct Bucket
 {
-    BoundStorageType<
-        1,
-        OffsetMaskedArray<64, 0, LevelData>,
-        PriceT,
-        uint32_t,
-        MaskedArrayStorage<64, LevelData>> levels{};
-    
+    rebind_offset_t<OffsetMaskedArray<64, 0, LevelData>, PriceT, uint32_t, MaskedArrayStorage<64, LevelData>> levels{};
     PriceT bucket_id = 0;
     uint32_t heap_pos = 0;
     MaskedArrayStorage<64, LevelData> levels_storage;
 
     explicit Bucket(PriceT bid = 0) noexcept : bucket_id(bid)
     {
-        static_assert(has_valid_storage_offset(^^Bucket::levels, ^^Bucket::levels_storage));
+        static_assert(std::meta::offset_of(^^Bucket::levels_storage).bytes == 64);
     }
 };
 
@@ -91,6 +87,8 @@ private:
 
     static constexpr std::pair<PriceT, uint32_t> get_bucket(PriceT price)
     {
+        if constexpr (TICK_SIZE > 1)
+            [[assume(price % TICK_SIZE == 0)]];
         PriceT bucket_id = price / (TICK_SIZE << 6);
         uint32_t slot = [&]()
         {
@@ -107,6 +105,7 @@ private:
             else
                 return diff / TICK_SIZE;
         }();
+        [[assume(slot < 64)]];
         return {bucket_id, slot};
     }
 
@@ -145,13 +144,18 @@ private:
 
     static constexpr uint64_t pack(PriceT bucket_id, uint32_t idx) 
     {
+        [[assume(idx < MAX_BUCKETS)]];
+        [[assume((static_cast<uint64_t>(bucket_id) >> (64 - IDX_BITS)) == 0)]];
         return (static_cast<uint64_t>(bucket_id) << IDX_BITS) | (idx & IDX_MASK);
     }
 
     static constexpr uint32_t unpack_idx(uint64_t entry) 
     {
-        return static_cast<uint32_t>(entry & IDX_MASK);
+        uint32_t idx = static_cast<uint32_t>(entry & IDX_MASK);
+        [[assume(idx < MAX_BUCKETS)]];
+        return idx;
     }
+
 
     auto on_move() 
     {
@@ -176,7 +180,9 @@ public:
 
     PriceT best_price() const 
     {
+        [[assume(!heap.empty())]];
         uint32_t idx = unpack_idx(heap.peek());
+        [[assume(pool[idx].levels.active_mask != 0)]];
         return [&](uint32_t slot)
         {
             auto base = bucket_base(pool[idx].bucket_id);
@@ -233,7 +239,7 @@ public:
         auto &levels = pool[idx].levels;
         if (!levels.contains(slot)) 
         {
-            levels.set(slot, LevelData{});
+            levels.set(slot, LevelData{});         
         }
         levels.template update<0>(slot, std::forward<Fn>(fn));
     }
@@ -249,6 +255,7 @@ public:
         pool[*idx].levels.erase(slot);
         if (pool[*idx].levels.is_empty())
         {
+            [[assume(pool[*idx].heap_pos < MAX_BUCKETS)]];
             heap.remove(pool[*idx].heap_pos, on_move());
             map.erase(bucket_id);
             pool.deallocate(*idx);
@@ -259,6 +266,10 @@ public:
     [[gnu::noinline]]
     void push_front(PriceT price, SrcArray &src, uint32_t src_offset, uint32_t count) 
     {
+        [[assume(count > 0 && count <= BATCH_LANES)]];
+        if constexpr (TICK_SIZE > 1)
+            [[assume(price % TICK_SIZE == 0)]];
+
         auto bucket_id = price / (TICK_SIZE << 6);
         uint32_t idx = map.insert(bucket_id, [&]() 
         {
@@ -290,19 +301,24 @@ public:
         pool[idx].levels.template scatter_from<1, 0>(src, src_offset, count, to_vidx32(vslots, pmask), PTr::slots_to_bitmask(vslots, pmask));
     }
 
+
+
     // Gathers up to needed levels into dst[dst_offset ..] (col 0 = PriceT, col 1 = LevelData)
-    template <uint32_t DstCap, ptrdiff_t DstOff>
-    [[gnu::noinline]]
-    uint32_t pop_up_to(OffsetMaskedArray<DstCap, DstOff, PriceT, LevelData> &dst, uint32_t dst_offset, uint32_t needed)
+    template <typename DstLoc, uint32_t DstCap>
+    uint32_t pop_up_to(BasicMaskedArray<DstLoc, DstCap, PriceT, LevelData> &dst, uint32_t dst_offset, uint32_t needed)
     {
         if (heap.empty())
             return 0;
 
+        [[assume(needed > 0)]];
         needed = std::min<uint32_t>(needed, BATCH_LANES);
 
         uint32_t idx = unpack_idx(heap.peek());
+        [[assume(pool[idx].levels.active_mask != 0)]];
+
         uint64_t take = pool[idx].levels.lowest_n_mask(needed);
         [[assume(take != 0)]];
+
         uint32_t cnt = std::popcount(take);
         auto pmask = _bzhi_u32(UINT32_MAX, cnt);
 

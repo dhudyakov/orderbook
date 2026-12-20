@@ -30,7 +30,7 @@ template <
     uint32_t MAX_BUCKETS = 1024,
     uint32_t MAX_CHUNKS = 16384,
     uint32_t CHUNK_CAP = 64,
-    uint32_t MAX_SPILL = std::min(column_batch_lanes<PriceT>(), column_batch_lanes<Level3Queue>()),
+    uint32_t MAX_SPILL = MaskedArrayStorage<TOP_CAPACITY, PriceT, Level3Queue>::MAX_BATCH_LANES,
     uint32_t REFILL_THRESHOLD = (TOP_CAPACITY > MAX_SPILL + 2) ? (TOP_CAPACITY - MAX_SPILL - 2) : 0>
     requires((std::is_void_v<OrderMeta> || ColumnElem<OrderMeta>) &&
              CHUNK_CAP >= 1 && CHUNK_CAP <= 64 &&

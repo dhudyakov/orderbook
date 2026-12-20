@@ -10,26 +10,34 @@
 template <
     FastSimdElem PriceT,
     PriceT TICK_SIZE,
-    ptrdiff_t TOP_STORAGE_OFFSET,
+    typename TopLocator,
     ColumnElem LevelData,
     uint32_t TOP_CAPACITY,
     uint32_t MAX_BUCKETS,
     typename Compare,
     uint32_t MAX_SPILL = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES,
     uint32_t REFILL_THRESHOLD = std::max(1U, TOP_CAPACITY / 4)>
-class OffsetBook
+class BasicBook
 {
 public:
+    using Top = BasicMaskedArray<TopLocator, TOP_CAPACITY, PriceT, LevelData>;
+    using TopStorage = typename Top::Storage;
     using PTr = RegTraits<PriceT>;
     using DTr = RegTraits<LevelData>;
     using Pool = BucketPool<PriceT, LevelData, MAX_BUCKETS>;
-    using Top = OffsetMaskedArray<TOP_CAPACITY, TOP_STORAGE_OFFSET, PriceT, LevelData>;
-    using TopStorage = typename Top::Storage;
     using Spill = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>;
-    using Self = OffsetBook;
+    using Self = BasicBook;
 
-    static constexpr ptrdiff_t TOP_OFFSET = TOP_STORAGE_OFFSET;
     static constexpr uint32_t BATCH_LANES = Top::MAX_BATCH_LANES;
+    constexpr bool has_dense_top() const noexcept
+    {
+        if constexpr (TOP_CAPACITY == 64)
+            return top.active_mask == UINT64_MAX || std::has_single_bit(top.active_mask + 1);
+        else
+            return (top.active_mask >> TOP_CAPACITY) == 0 && std::has_single_bit(top.active_mask + 1);
+    }
+
+
 
 protected:
     static constexpr uint32_t P_REGS = TOP_CAPACITY / PTr::LANES;
@@ -38,10 +46,15 @@ protected:
     Top top;
     Spill spill;
 
+public:
+
     void spill_tail()
     {
+        [[assume(has_dense_top() && top.count() == TOP_CAPACITY)]];
         __m512i last_reg = top.template column<0>().regs[P_REGS - 1];
         PriceT worst_p = PTr::lane0(PTr::alignr_right1(last_reg, last_reg));
+        if constexpr (TICK_SIZE > 1)
+            [[assume(worst_p % TICK_SIZE == 0)]];
         
         auto same_mask = [&]
         {
@@ -58,28 +71,37 @@ protected:
             }
         }();
         uint32_t count = std::min<uint32_t>(std::popcount(same_mask), MAX_SPILL);
+        [[assume(count > 0 && count <= MAX_SPILL)]];
         uint32_t offset = TOP_CAPACITY - count;
+        [[assume(offset < TOP_CAPACITY)]];
 
         spill.push_front(worst_p, top, offset, count);
         top.erase_mask(~_bzhi_u64(UINT64_MAX, offset));
+        [[assume(has_dense_top())]];
     }
 
     void maybe_refill()
     {
+        [[assume(has_dense_top())]];
         uint32_t cnt = top.count();
         if (cnt <= REFILL_THRESHOLD && !spill.empty())
         {
+            [[assume(cnt + BATCH_LANES <= TOP_CAPACITY)]];
             spill.pop_up_to(top, cnt, BATCH_LANES);
+            [[assume(has_dense_top())]];
         }
     }
 
-
-public:
-    explicit OffsetBook(Pool &pool) : spill(pool) {}
+    template <typename... TopArgs>
+        requires std::constructible_from<Top, TopArgs...>
+    explicit BasicBook(Pool &pool, TopArgs &&...top_args) noexcept(std::is_nothrow_constructible_v<Top, TopArgs...>)
+        : top(std::forward<TopArgs>(top_args)...), spill(pool)
+    {
+    }
 
     bool empty() const { return top.is_empty(); }
-    PriceT best_price() const { return top.template top<0>(); }
-    decltype(auto) best_data() const { return top.template top<1>(); }
+    PriceT best_price() const { [[assume(!empty() && has_dense_top())]]; return top.template top<0>(); }
+    decltype(auto) best_data() const { [[assume(!empty() && has_dense_top())]]; return top.template top<1>(); }
 
     const Top &get_top() const { return top; }
     const Spill &get_spill() const { return spill; }
@@ -98,8 +120,12 @@ public:
 
     void insert_or_update(PriceT price, std::invocable<LevelData &> auto &&fn)
     {
+        [[assume(has_dense_top())]];
+        if constexpr (TICK_SIZE > 1)
+            [[assume(price % TICK_SIZE == 0)]];
         auto [pos, found] = top.find(price, comp);
         uint32_t cnt      = top.count();
+        [[assume(pos <= cnt)]];
 
         if (pos < cnt)
         {
@@ -135,8 +161,11 @@ public:
     
     void insert_at(uint32_t level_idx, PriceT price, LevelData data)
     {
-        uint32_t cnt = top.count();
-        if (level_idx < cnt)
+        [[assume(has_dense_top() && level_idx <= top.count())]];
+        if constexpr (TICK_SIZE > 1)
+            [[assume(price % TICK_SIZE == 0)]];
+
+        if (uint32_t cnt = top.count(); level_idx < cnt)
         {
             if (cnt == TOP_CAPACITY)
                 spill_tail();
@@ -158,6 +187,10 @@ public:
 
     void update_at(uint32_t level_idx, PriceT price, std::invocable<LevelData &> auto &&fn)
     {
+        [[assume(has_dense_top() && level_idx <= top.count())]];
+        if constexpr (TICK_SIZE > 1)
+            [[assume(price % TICK_SIZE == 0)]];
+
         if (level_idx < top.count())
         {
             top.template update<1>(level_idx, std::forward<decltype(fn)>(fn));
@@ -169,6 +202,10 @@ public:
 
     void remove_at(uint32_t level_idx, PriceT price)
     {
+        [[assume(has_dense_top() && level_idx <= top.count())]];
+        if constexpr (TICK_SIZE > 1)
+            [[assume(price % TICK_SIZE == 0)]];
+
         if (level_idx < top.count())
         {
             top.remove(level_idx);
@@ -182,8 +219,13 @@ public:
         requires std::same_as<std::invoke_result_t<ConsumeLevelFn, PriceT, LevelData &>, std::pair<bool, bool>>
     void sweep(PriceT limit_price, ConsumeLevelFn &&consume_level)
     {
+        [[assume(has_dense_top())]];
+        if constexpr (TICK_SIZE > 1)
+            [[assume(limit_price % TICK_SIZE == 0)]];
+
         while (!empty())
         {
+            [[assume(has_dense_top())]];
             PriceT best_p = best_price();
             if (comp(limit_price, best_p)) 
             {
@@ -210,7 +252,6 @@ public:
     }
 };
 
-
 template <
     FastSimdElem PriceT,
     PriceT TICK_SIZE,
@@ -220,10 +261,8 @@ template <
     typename Compare = std::less<>,
     uint32_t MAX_SPILL = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES,
     uint32_t REFILL_THRESHOLD = std::max(1U, TOP_CAPACITY / 4)>
-class Book : public BoundStorageType<
-    2,
-    OffsetBook<PriceT, TICK_SIZE, 0, LevelData, TOP_CAPACITY, MAX_BUCKETS, Compare, MAX_SPILL, REFILL_THRESHOLD>,
-    MaskedArrayStorage<TOP_CAPACITY, PriceT, LevelData>>
+class Book : public rebind_offset_t<BasicBook<PriceT, TICK_SIZE, StorageOffset<0>, LevelData, TOP_CAPACITY, MAX_BUCKETS, Compare, MAX_SPILL, REFILL_THRESHOLD>,
+        MaskedArrayStorage<TOP_CAPACITY, PriceT, LevelData>>
 {
     MaskedArrayStorage<TOP_CAPACITY, PriceT, LevelData> top_storage;
 
@@ -236,3 +275,4 @@ public:
         static_assert(has_valid_storage_offset(^^Book::top, ^^Book::top_storage));
     }
 };
+
