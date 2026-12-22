@@ -21,9 +21,70 @@
 * Each probe step evaluates all 8 keys in parallel via `vpcmpeqq` against the target key and `EMPTY`/`TOMBSTONE` sentinels, resolving slots with `tzcnt`.
 
 
+## Microarchitectural Performance (`llvm-mca`)
+
+### Analysis Methodology & Branch Modeling
+
+Static cycle and throughput measurements are collected using **`llvm-mca`** targeting **Intel Granite Rapids** (`-march=graniterapids`, GCC 16 `-std=c++26 -O3`, `llvm-mca -mcpu=graniterapids --iterations=1`):
+
+* **In-Core L1 Execution Model:** `llvm-mca` models instruction dispatch, register renaming, execution port pressure, and dependency latencies assuming **L1-resident data** and **zero branch misprediction penalties** (L2/DRAM cache misses and speculative branch misprediction recovery are not simulated).
+* **Linearized Straight-Line Traces:** Because `llvm-mca` does not simulate dynamic branch prediction or follow backward loop edges, each compiled function is extracted from `objdump` into a single straight-line basic-block sequence with out-of-line cold error blocks (`[clone .cold]`) excluded:
+  * **Fast-Path Hit Traces (`hot_hit`):** Follows the primary forward SIMD / hash-map match jump (`jne`) into the L1 hot path and treats subsequent conditional branches as fall-throughs.
+  * **Sequential Layout Traces (`linear`):** Treats all conditional jumps as non-taken fall-throughs along the compiler's primary layout.
+
+---
+
+### Cycle & Throughput Breakdown (`uint64_t` Price, `TOP_CAPACITY = 24`)
+
+#### 1. `TopBook` Primitives (`MaskedArray` — 3 AVX-512 Registers = 24 Levels)
+
+| Operation & Executed Path | Total Cycles | Instructions | Block RThroughput | Verified Instructions Executed |
+| :--- | :---: | :---: | :---: | :--- |
+| **`lower_bound` (register-0 hit)** | **22** | 19 | 5.0 | Loads occupancy mask, compares 8 prices in reg-0 (`vpcmpleuq` / `vpcmpeqq`), extracts index (`tzcnt`). |
+| **`insert` (in-register shift)** | **45** | 59 | 10.3 | Shifts price and `QuoteData64` registers right (`valignq` + `vmovdqa64`), updates occupancy mask (`pdep`). |
+| **`remove` (in-register shift)** | **42** | 53 | 9.7 | Shifts price and `QuoteData64` registers left (`valignq` + `vmovdqa64`), clears bit via BMI2 (`pext`). |
+
+#### 2. `SpillBook` Primitives (Bucketed Bitmask + AVX-512 Heap)
+
+| Operation & Executed Path | Total Cycles | Instructions | Block RThroughput | Verified Instructions Executed |
+| :--- | :---: | :---: | :---: | :--- |
+| **`add_level` (bucket hit)** | **62** | 71 | 12.7 | Probes `SimdBucketHashMap` (`vpcmpeqq` + `tzcnt`), masked AVX-512 store into bucket (`vmovdqa64 {k2}`), sets bucket bit (`or`). |
+| **`update_level` (bucket hit)** | **61** | 49 | 7.7 | Computes 64-tick bucket key (`shr 6`), probes `SimdBucketHashMap` (`vpcmpeqq` + `tzcnt`), checks bucket bit (`bt`). |
+| **`remove_level` (bucket remains non-empty)** | **62** | 68 | 12.5 | Probes `SimdBucketHashMap`, clears level bit (`rol` + `and`), confirms bucket remains non-empty (`cmp 0`), returns. |
+
+#### 3. `TopBook` <-> `SpillBook` Batch Transfers (8-Level Register Granularity)
+
+| Operation & Executed Path | Total Cycles | Instructions | Block RThroughput | Verified Instructions Executed |
+| :--- | :---: | :---: | :---: | :--- |
+| **`TopBook::gather_to` (evict 8 levels)** | **60** | 17 | 7.0 | Compresses active tail lanes (`vpcompressb`) and gathers up to 8 evicted levels (`vpgatherdq`). |
+| **`SpillBook::push_front` (bucket hit -> scatter)** | **48** | 49 | 8.5 | Probes `SimdBucketHashMap` for existing bucket (`vpcmpeqq` + `tzcnt`), computes bucket offset, jumps to `vpscatterdq` scatter block. |
+| **`SpillBook::pop_up_to` (pop up to 8 best levels)** | **76** | 74 | 17.8 | Reads top heap bucket, extracts up to 8 set bits (`pdep` + `vpcompressb`), gathers payloads (`vpgatherdq`), adds base price (`vpaddq`), clears bucket bits. |
+| **`TopBook::scatter_from` (write up to 8 levels)** | **31** | 9 | 5.2 | Scatters up to 8 refilled levels (`vpscatterdq`) into `TopBook` slots and updates occupancy mask. |
+
+#### 4. End-to-End Level-2 Order Book (`Book` / `Level2BookBuilder`)
+
+`Level2BookBuilder` forwards directly to `Book` with an 8-byte `LevelData` payload (`{uint32_t qty, uint32_t order_count}`):
+
+| Operation & Executed Path | Total Cycles | Instructions | Block RThroughput | Verified Instructions Executed |
+| :--- | :---: | :---: | :---: | :--- |
+| **`insert` (Top-of-Book hit, non-full)** | **60** | 115 | 20.0 | Searches all 3 `TopBook` price registers (`vpcmpleuq`), shifts keys/values in-register (`valignq`), updates occupancy mask (`pdep`). |
+| **`update` / `delta` (Top register-0 hit)** | **61** | 39 | 7.0 | Finds level in reg-0 (`vpcmpleuq`), extracts `LevelData` (`vpcompressq`), mutates in place, masked store (`vmovdqa64 {k1}`). |
+| **`remove` (Top hit + 8-level refill + `Slab` free)** | **100** | 229 | 44.8 | Removes from `TopBook`, gathers 8 levels from `SpillBook` (`pdep` + `vpcompressb` + `vpgatherdq`), pops empty heap bucket, erases from `SimdBucketHashMap`, frees `Slab` slot (`bts`). |
+
+#### 5. End-to-End Level-3 Order Book & Matching Engine (`Level3BookBuilder`)
+
+| Operation & Executed Path | `void` Metadata | 8-Byte `OrderMeta` | Verified Instructions Executed |
+| :--- | :---: | :---: | :--- |
+| **`on_bid_add` (Top hit, complete)** | **78 cycles** | — | Searches `TopBook` (`vpcmpnltuq` + `tzcnt`), allocates `OrderChunk` slot (`lzcnt` + `bts`), masked AVX-512 stores (`OrderIdT` + `QtyT`), inserts into `SimdBucketHashMap`. |
+| **`on_ask_cancel` (chunk non-empty)** | **61 cycles** | **62 cycles** | Probes `SimdBucketHashMap` (`vpcmpeqq` + `tzcnt`), tombstones slot (`sbb`), clears `OrderChunk` bit (`rol` + `and`), returns. |
+| **`on_modify` (in-place)** | **62 cycles** | **75 cycles** | Probes `SimdBucketHashMap`, updates `QtyT` via masked AVX-512 store (`vmovdqa32 {k1}`) (plus `OrderMeta` store when present). |
+| **`submit_bid` (FIFO match + chunk unlink)** | **85 cycles** | — | Reads best ask (`vmovdqa32` + `vpcompressq`), compresses head chunk IDs/qtys (`vpcompressd` + `vpcompressq`), fills resting order, unlinks chunk, frees `Slab` slot (`bts`). |
+| **`submit_bid` (FIFO match + resting bid insert)** | — | **142 cycles** | Executes FIFO partial match + `OrderMeta` update, then falls through into resting bid insertion across `TopBook` / `SpillBook`. |
+| **`prorata` (64-order SIMD sum + 1st pro-rata share)** | **113 cycles** | — | Sums all 64 `OrderChunk` quantities in 4 masked AVX-512 passes (`kshiftrq` + `vmovdqa32` + `vpaddd`), computes pro-rata floor fill (`imul` + `div`), records remainder entry. |
+
 ---
 
 
 ## Acknowledgments
 
-Special thanks to **Google AI** for design discussions, assembly analysis, and optimization assistance.
+Special thanks to **Google AI** for design discussions, code generation, assembly analysis, and optimization assistance.
