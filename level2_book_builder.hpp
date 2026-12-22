@@ -6,13 +6,16 @@
 
 template <
     std::unsigned_integral PriceT,
-    uint32_t TOP_CAPACITY = 32,
-    uint32_t MAX_BUCKETS = 1024,
-    uint32_t MAX_SPILL = MaskedArrayStorage<TOP_CAPACITY, PriceT, uint64_t>::MAX_BATCH_LANES,
-    uint32_t REFILL_THRESHOLD = (TOP_CAPACITY > MAX_SPILL + 2) ? (TOP_CAPACITY - MAX_SPILL - 2) : 0>
+    PriceT TICK_SIZE,
+    uint32_t TOP_CAPACITY>
+    requires (FastSimdElem<PriceT> &&
+              TICK_SIZE >= 1 &&
+              (TICK_SIZE << 6) < (1ULL << 52) &&
+              TOP_CAPACITY >= 1)
 class Level2BookBuilder
 {
 public:
+
     struct LevelData
     {
         uint32_t qty = 0;
@@ -21,9 +24,13 @@ public:
         constexpr bool operator==(const LevelData &) const = default;
     };
 
-    using Pool = BucketPool<PriceT, LevelData, MAX_BUCKETS>;
-    using AskBook = Book<PriceT, 1, LevelData, TOP_CAPACITY, MAX_BUCKETS, std::less<>, MAX_SPILL, REFILL_THRESHOLD>;
-    using BidBook = Book<PriceT, 1, LevelData, TOP_CAPACITY, MAX_BUCKETS, std::greater<>, MAX_SPILL, REFILL_THRESHOLD>;
+    using Pool = BucketPool<1024*1024, PriceT, LevelData>;
+
+
+    using AskBook = Book<Pool, TICK_SIZE, TOP_CAPACITY, std::less<void>>;
+    using BidBook = Book<Pool, TICK_SIZE, TOP_CAPACITY, std::greater<void>>;
+
+
 
 private:
     Pool pool;

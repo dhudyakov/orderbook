@@ -131,6 +131,11 @@ public:
         return std::forward_like<decltype(self)>(self.col_.get(idx));
     }
 
+    static constexpr size_t max_size() noexcept
+    {
+        return CAPACITY;
+    }
+
     template <typename... Args>
         requires std::constructible_from<T, Args...>
     uint32_t allocate(Args &&...args)
@@ -258,4 +263,289 @@ public:
         return (live_mask_[idx / BLOCK_SIZE] & (MaskT{1} << (idx % BLOCK_SIZE))) != 0;
     }
 
+};
+
+struct CacheLineMask
+{
+    using Tr = RegTraits<uint64_t>;
+
+    __m512i reg;
+
+    uint8_t avail_lanes() const noexcept
+    {
+        return static_cast<uint8_t>(Tr::cmpne(reg, Tr::zero()));
+    }
+
+    bool is_full() const noexcept
+    {
+        return avail_lanes() == 0;
+    }
+
+    uint32_t first_avail() const noexcept
+    {
+        uint8_t avail = avail_lanes();
+        if (avail == 0)
+            return 512u;
+
+        uint32_t lane = std::countr_zero(avail);
+        [[assume(lane < 8u)]];
+        uint64_t w = Tr::get_lane(reg, lane);
+        [[assume(w != 0ULL)]];
+        return lane * 64u + std::countr_zero(w);
+    }
+
+    std::pair<uint32_t, bool> allocate_bit_unchecked() noexcept
+    {
+        uint8_t avail = avail_lanes();
+        [[assume(avail != 0)]];
+
+        uint32_t lane = std::countr_zero(avail);
+        [[assume(lane < 8u)]];
+        uint64_t w = Tr::get_lane(reg, lane);
+        [[assume(w != 0ULL)]];
+
+        uint32_t bit     = std::countr_zero(w);
+        uint64_t updated = w & ~(1ULL << bit);
+        reg = Tr::set_lane(reg, lane, updated);
+
+        return {lane * 64u + bit, std::has_single_bit(avail) && (updated == 0ULL)};
+    }
+
+    void clear_bit(uint32_t bit) noexcept
+    {
+        [[assume(bit < 512u)]];
+        uint32_t lane = bit / 64u;
+        uint32_t sub  = bit % 64u;
+        uint64_t w    = Tr::get_lane(reg, lane);
+        [[assume(((w >> sub) & 1ULL) == 1ULL)]];
+        reg = Tr::set_lane(reg, lane, w & ~(1ULL << sub));
+    }
+
+    bool free_bit(uint32_t bit) noexcept
+    {
+        [[assume(bit < 512u)]];
+        bool was_full = is_full();
+        uint32_t lane = bit / 64u;
+        uint32_t sub  = bit % 64u;
+        uint64_t w    = Tr::get_lane(reg, lane);
+        [[assume(((w >> sub) & 1ULL) == 0ULL)]];
+        reg = Tr::set_lane(reg, lane, w | (1ULL << sub));
+        return was_full;
+    }
+
+    void set_bit(uint32_t bit) noexcept
+    {
+        [[assume(bit < 512u)]];
+        uint32_t lane = bit / 64u;
+        uint32_t sub  = bit % 64u;
+        uint64_t w    = Tr::get_lane(reg, lane);
+        reg = Tr::set_lane(reg, lane, w | (1ULL << sub));
+    }
+
+    size_t free_count() const noexcept
+    {
+        return static_cast<size_t>(Tr::reduce_add(_mm512_popcnt_epi64(reg)));
+    }
+};
+
+template <typename HeaderT, typename T, size_t SLAB_SIZE>
+    requires (std::has_single_bit(SLAB_SIZE) &&
+              SLAB_SIZE >= 4096uz &&
+              SLAB_SIZE <= (1uz << 28) &&
+              SLAB_SIZE >= alignof(T))
+struct alignas(SLAB_SIZE) Slab
+{
+    static constexpr size_t SLAB_MASK = ~(SLAB_SIZE - 1uz);
+
+    template <size_t N>
+    struct AlignedStorage
+    {
+        alignas(T) std::byte data[N * sizeof(T)];
+    };
+
+    template <size_t N>
+    using LayoutTuple = StructTuple<
+        HeaderT,
+        CacheLineMask,
+        CacheLineMask[(N + 511uz) / 512uz],
+        AlignedStorage<N>
+    >;
+
+    static constexpr size_t SLOT_COUNT = []() consteval -> size_t
+    {
+        constexpr size_t MAX_N = std::min(SLAB_SIZE / sizeof(T), 512uz * 512uz);
+        constexpr size_t MAX_L = (MAX_N + 511uz) / 512uz;
+
+        template for (constexpr size_t i : std::views::iota(0uz, MAX_L))
+        {
+            constexpr size_t L  = MAX_L - i;
+            constexpr size_t lo = (L - 1uz) * 512uz + 1uz;
+            constexpr size_t hi = std::min(L * 512uz, MAX_N);
+
+            if constexpr (sizeof(LayoutTuple<lo>) <= SLAB_SIZE)
+            {
+                for (size_t n = hi; n >= lo; --n)
+                {
+                    if (LayoutTuple<lo>::OFFSETS[3] + n * sizeof(T) <= SLAB_SIZE)
+                        return n;
+                }
+            }
+        }
+        return 0uz;
+    }();
+    static_assert(SLOT_COUNT > 0uz);
+
+    static constexpr uint32_t SLOT_BITS   = std::bit_width(SLOT_COUNT - 1uz);
+    static constexpr size_t   TIER1_LINES = (SLOT_COUNT + 511uz) / 512uz;
+    static constexpr auto     OFFSETS     = LayoutTuple<SLOT_COUNT>::OFFSETS;
+
+    [[no_unique_address]] HeaderT header{};
+    CacheLineMask tier2;
+    CacheLineMask tier1[TIER1_LINES];
+    AlignedStorage<SLOT_COUNT> storage;
+
+    Slab() noexcept
+    {
+        static_assert(offsetof(Slab, tier2)   == OFFSETS[1]);
+        static_assert(offsetof(Slab, tier1)   == OFFSETS[2]);
+        static_assert(offsetof(Slab, storage) == OFFSETS[3]);
+        static_assert(sizeof(Slab)            <= SLAB_SIZE);
+
+        using Tr = CacheLineMask::Tr;
+
+        auto make_prefix_words = [](size_t count) consteval -> std::array<uint64_t, 8uz>
+        {
+            std::array<uint64_t, 8uz> w{};
+            size_t full_words = count / 64uz;
+            size_t rem_bits   = count % 64uz;
+
+            for (size_t i = 0uz; i < full_words; ++i)
+                w[i] = ~0ULL;
+
+            if (full_words < 8uz && rem_bits != 0uz)
+                w[full_words] = (1ULL << rem_bits) - 1ULL;
+
+            return w;
+        };
+
+        tier2.reg = std::apply([](auto... x) noexcept { return Tr::set(x...); }, make_prefix_words(TIER1_LINES));
+
+        constexpr size_t full_lines = SLOT_COUNT / 512uz;
+        for (size_t line = 0uz; line < full_lines; ++line)
+            tier1[line].reg = Tr::set(~0ULL);
+
+        constexpr size_t rem_slots = SLOT_COUNT % 512uz;
+        if constexpr (rem_slots != 0uz)
+            tier1[TIER1_LINES - 1uz].reg = std::apply([](auto... x) noexcept { return Tr::set(x...); }, make_prefix_words(rem_slots));
+    }
+
+    using header_type = HeaderT;
+    using value_type  = T;
+
+    static constexpr size_t max_size() noexcept
+    {
+        return SLOT_COUNT;
+    }
+
+    size_t size() const noexcept
+    {
+        size_t free_total = 0uz;
+        for (size_t line = 0uz; line < TIER1_LINES; ++line)
+            free_total += tier1[line].free_count();
+        [[assume(free_total <= SLOT_COUNT)]];
+        return SLOT_COUNT - free_total;
+    }
+
+    bool empty() const noexcept
+    {
+        return size() == 0uz;
+    }
+
+    bool full() const noexcept
+    {
+        return tier2.is_full();
+    }
+
+    static Slab *from_element(void *p) noexcept
+    {
+        uintptr_t base = reinterpret_cast<uintptr_t>(p) & SLAB_MASK;
+        return std::start_lifetime_as<Slab>(reinterpret_cast<void *>(base));
+    }
+
+    auto &operator[](this auto &&self, uint32_t idx) noexcept
+    {
+        [[assume(idx < SLOT_COUNT)]];
+        return *std::start_lifetime_as<T>(self.storage.data + static_cast<size_t>(idx) * sizeof(T));
+    }
+
+    template <typename... Args>
+        requires std::constructible_from<T, Args...>
+    [[nodiscard]] uint32_t allocate(Args &&...args)
+    {
+        uint32_t line = tier2.first_avail();
+        if (line < TIER1_LINES) [[likely]]
+        {
+            auto [sub, line_full] = tier1[line].allocate_bit_unchecked();
+            [[assume(sub < 512u)]];
+
+            if (line_full) [[unlikely]]
+                tier2.clear_bit(line);
+
+            size_t idx = static_cast<size_t>(line) * 512uz + sub;
+            [[assume(idx < SLOT_COUNT)]];
+
+            std::construct_at(std::start_lifetime_as<T>(storage.data + idx * sizeof(T)),
+                              std::forward<Args>(args)...);
+            return static_cast<uint32_t>(idx);
+        }
+
+        [] [[noreturn, gnu::cold, gnu::noinline]] ()
+        {
+            throw std::bad_alloc{};
+        }();
+    }
+
+    bool deallocate(uint32_t idx) noexcept
+    {
+        [[assume(idx < SLOT_COUNT)]];
+        std::destroy_at(std::start_lifetime_as<T>(storage.data + static_cast<size_t>(idx) * sizeof(T)));
+
+        uint32_t line = idx / 512u;
+        uint32_t sub  = idx % 512u;
+        [[assume(line < TIER1_LINES)]];
+
+        if (tier1[line].free_bit(sub)) [[unlikely]]
+            return tier2.free_bit(line);
+        return false;
+    }
+
+    template <typename Fn>
+    void for_each_allocated(this auto &&self, Fn &&fn)
+    {
+        using Tr           = CacheLineMask::Tr;
+        auto *base         = std::start_lifetime_as<T>(self.storage.data);
+        const __m512i zero = Tr::set(0ULL);
+
+        for (size_t line = 0uz; line < TIER1_LINES; ++line)
+        {
+            __m512i reg      = self.tier1[line].reg;
+            size_t line_base = line * 512uz;
+
+            for (size_t w = 0uz; w < 8uz; ++w)
+            {
+                uint64_t taken_word = ~Tr::lane0(reg);
+                size_t word_base    = line_base + w * 64uz;
+
+                for (uint32_t bit : BitRange{taken_word})
+                {
+                    size_t idx = word_base + bit;
+                    if (idx >= SLOT_COUNT)
+                        return;
+                    std::forward<Fn>(fn)(base[idx]);
+                }
+
+                reg = Tr::alignr_left1(reg, zero);
+            }
+        }
+    }
 };

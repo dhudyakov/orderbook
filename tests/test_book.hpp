@@ -13,10 +13,11 @@
 template <typename PriceT, PriceT TICK_SIZE, typename LevelData, uint32_t TOP_CAP, typename Compare>
 void test_book_suite(const char *label)
 {
-    constexpr uint32_t MAX_BUCKETS = 256;
-    using OrderBook = Book<PriceT, TICK_SIZE, LevelData, TOP_CAP, MAX_BUCKETS, Compare>;
+    using Pool = BucketPool<256*1024,PriceT, LevelData>;
+    using OrderBook = Book<Pool, TICK_SIZE, TOP_CAP, Compare>;
 
-    typename OrderBook::Pool pool;
+
+    Pool pool;
     OrderBook book(pool);
     assert(book.empty());
 

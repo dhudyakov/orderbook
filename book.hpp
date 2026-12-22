@@ -8,27 +8,30 @@
 #include "spill_book.hpp"
 
 template <
-    FastSimdElem PriceT,
-    PriceT TICK_SIZE,
+    typename Pool,
+    typename Pool::value_type::price_type TICK_SIZE,
     typename TopLocator,
-    ColumnElem LevelData,
     uint32_t TOP_CAPACITY,
-    uint32_t MAX_BUCKETS,
-    typename Compare,
-    uint32_t MAX_SPILL = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES,
-    uint32_t REFILL_THRESHOLD = std::max(1U, TOP_CAPACITY / 4)>
+    typename Compare>
 class BasicBook
 {
 public:
-    using Top = BasicMaskedArray<TopLocator, TOP_CAPACITY, PriceT, LevelData>;
-    using TopStorage = typename Top::Storage;
-    using PTr = RegTraits<PriceT>;
-    using DTr = RegTraits<LevelData>;
-    using Pool = BucketPool<PriceT, LevelData, MAX_BUCKETS>;
-    using Spill = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>;
     using Self = BasicBook;
 
-    static constexpr uint32_t BATCH_LANES = Top::MAX_BATCH_LANES;
+    using BucketT   = typename Pool::value_type;
+    using PriceT    = typename BucketT::price_type;
+    using LevelData = typename BucketT::level_type;
+    using PTr       = RegTraits<PriceT>;
+    using DTr       = RegTraits<LevelData>;
+    using Top       = BasicMaskedArray<TopLocator, TOP_CAPACITY, PriceT, LevelData>;
+    using Spill     = SpillBook<Pool, TICK_SIZE, Compare>;
+
+    static constexpr uint32_t BATCH_LANES      = Top::MAX_BATCH_LANES;
+    static constexpr uint32_t MAX_SPILL        = BATCH_LANES;
+    static constexpr uint32_t REFILL_THRESHOLD = (TOP_CAPACITY > MAX_SPILL) ? (TOP_CAPACITY - MAX_SPILL) : 0;
+
+
+
     constexpr bool has_dense_top() const noexcept
     {
         if constexpr (TOP_CAPACITY == 64)
@@ -253,21 +256,19 @@ public:
 };
 
 template <
-    FastSimdElem PriceT,
-    PriceT TICK_SIZE,
-    ColumnElem LevelData,
+    typename Pool,
+    typename Pool::value_type::price_type TICK_SIZE,
     uint32_t TOP_CAPACITY,
-    uint32_t MAX_BUCKETS,
-    typename Compare = std::less<>,
-    uint32_t MAX_SPILL = SpillBook<PriceT, TICK_SIZE, LevelData, MAX_BUCKETS, Compare>::BATCH_LANES,
-    uint32_t REFILL_THRESHOLD = std::max(1U, TOP_CAPACITY / 4)>
-class Book : public rebind_offset_t<BasicBook<PriceT, TICK_SIZE, StorageOffset<0>, LevelData, TOP_CAPACITY, MAX_BUCKETS, Compare, MAX_SPILL, REFILL_THRESHOLD>,
-        MaskedArrayStorage<TOP_CAPACITY, PriceT, LevelData>>
+    typename Compare>
+class Book : public rebind_offset_t<
+    BasicBook<Pool, TICK_SIZE, StorageOffset<0>, TOP_CAPACITY, Compare>,
+    MaskedStorage<std::make_index_sequence<2uz>, TOP_CAPACITY,
+                  typename Pool::value_type::price_type,
+                  typename Pool::value_type::level_type>>
 {
-    MaskedArrayStorage<TOP_CAPACITY, PriceT, LevelData> top_storage;
+    MaskedArrayStorage<TOP_CAPACITY, typename Pool::value_type::price_type, typename Pool::value_type::level_type> top_storage;
 
 public:
-    using Pool = BucketPool<PriceT, LevelData, MAX_BUCKETS>;
 
     explicit Book(Pool &pool) noexcept
         : Book::Self(pool)

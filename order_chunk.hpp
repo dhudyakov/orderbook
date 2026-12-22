@@ -14,14 +14,16 @@ decltype(auto) select(auto &&...args)
 }
 
 template <uint32_t CHUNK_CAP, ColumnElem... ColTs>
-    requires(sizeof...(ColTs) > 0 && CHUNK_CAP >= 1 && CHUNK_CAP <= 64)
-struct alignas(64) OrderChunk
+    requires (CHUNK_CAP >= 1 && CHUNK_CAP <= 64)
+struct OrderChunk
 {
     static constexpr uint32_t INVALID_IDX = UINT32_MAX;
 
     [[no_unique_address]] MaskedArray<CHUNK_CAP, ColTs...> orders{};
     uint32_t prev = INVALID_IDX;
     uint32_t next = INVALID_IDX;
+    
+    static constexpr uint32_t max_size() noexcept { return CHUNK_CAP; }
 
     bool is_empty() const
     {
@@ -122,8 +124,8 @@ struct alignas(64) OrderChunk
     }
 };
 
-template <uint32_t MAX_CHUNKS, uint32_t CHUNK_CAP, ColumnElem... ColTs>
-using ChunkPool = ObjectPool<OrderChunk<CHUNK_CAP, ColTs...>, MAX_CHUNKS>;
+template <size_t SLAB_SIZE, uint32_t CHUNK_CAP, ColumnElem... ColTs>
+using ChunkPool = Slab<int, OrderChunk<CHUNK_CAP, ColTs...>, SLAB_SIZE>;
 
 struct Level3Queue
 {

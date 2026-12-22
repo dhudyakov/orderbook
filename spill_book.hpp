@@ -17,6 +17,9 @@
 template <FastSimdElem PriceT, ColumnElem LevelData>
 struct Bucket
 {
+    using price_type = PriceT;
+    using level_type = LevelData;
+
     rebind_offset_t<OffsetMaskedArray<64, 0, LevelData>, PriceT, uint32_t, MaskedArrayStorage<64, LevelData>> levels{};
     PriceT bucket_id = 0;
     uint32_t heap_pos = 0;
@@ -28,26 +31,27 @@ struct Bucket
     }
 };
 
-
-template <FastSimdElem PriceT, ColumnElem LevelData, uint32_t MAX_BUCKETS>
-    requires ((MAX_BUCKETS & (MAX_BUCKETS - 1)) == 0 && MAX_BUCKETS <= (1U << 20))
-using BucketPool = ObjectPool<Bucket<PriceT, LevelData>, MAX_BUCKETS>;
-
+template <size_t SLAB_SIZE, FastSimdElem PriceT, ColumnElem LevelData>
+using BucketPool = Slab<int, Bucket<PriceT, LevelData>, SLAB_SIZE>;
 
 template <
-    std::unsigned_integral PriceT,
-    PriceT TICK_SIZE,
-    ColumnElem LevelData,
-    uint32_t MAX_BUCKETS,
+    typename Pool,
+    typename Pool::value_type::price_type TICK_SIZE,
     typename Compare>
-    requires (FastSimdElem<PriceT> && TICK_SIZE >= 1 && (TICK_SIZE << 6) < (1ULL << 52))
+    requires (TICK_SIZE >= 1 &&
+              (TICK_SIZE << 6) < (1ULL << 52) &&
+              Pool::max_size() >= 1 &&
+              Pool::max_size() <= (1uz << 20))
 class SpillBook
 {
 public:
-    using PTr = RegTraits<PriceT>;
-    using DTr = RegTraits<LevelData>;
-    using Pool = BucketPool<PriceT, LevelData, MAX_BUCKETS>;
+    using BucketT   = typename Pool::value_type;
+    using PriceT    = typename BucketT::price_type;
+    using LevelData = typename BucketT::level_type;
+    using PTr       = RegTraits<PriceT>;
+    using DTr       = RegTraits<LevelData>;
 
+    static constexpr uint32_t MAX_BUCKETS = static_cast<uint32_t>(Pool::max_size());
     static constexpr uint32_t BATCH_LANES = std::min(PTr::LANES, DTr::LANES);
 
 private:
@@ -134,17 +138,17 @@ private:
         }
     }
 
-    using HashMap = SimdBucketHashMap<PriceT, uint32_t, MAX_BUCKETS * 2,
+    using HashMap = SimdBucketHashMap<PriceT, uint32_t, Pool::max_size() * 2,
         std::bit_cast<PriceT>(static_cast<RawKeyOf<PriceT>>(~0ULL)),
         std::bit_cast<PriceT>(static_cast<RawKeyOf<PriceT>>(~1ULL)) >;
 
     Pool &pool;
-    BlockHeap<uint64_t, MAX_BUCKETS, Compare> heap;
+    BlockHeap<uint64_t, Pool::max_size(), Compare> heap;
     HashMap map;
 
     static constexpr uint64_t pack(PriceT bucket_id, uint32_t idx) 
     {
-        [[assume(idx < MAX_BUCKETS)]];
+        [[assume(idx < Pool::max_size())]];
         [[assume((static_cast<uint64_t>(bucket_id) >> (64 - IDX_BITS)) == 0)]];
         return (static_cast<uint64_t>(bucket_id) << IDX_BITS) | (idx & IDX_MASK);
     }
@@ -152,7 +156,7 @@ private:
     static constexpr uint32_t unpack_idx(uint64_t entry) 
     {
         uint32_t idx = static_cast<uint32_t>(entry & IDX_MASK);
-        [[assume(idx < MAX_BUCKETS)]];
+        [[assume(idx < Pool::max_size())]];
         return idx;
     }
 
@@ -255,7 +259,7 @@ public:
         pool[*idx].levels.erase(slot);
         if (pool[*idx].levels.is_empty())
         {
-            [[assume(pool[*idx].heap_pos < MAX_BUCKETS)]];
+            [[assume(pool[*idx].heap_pos < Pool::max_size())]];
             heap.remove(pool[*idx].heap_pos, on_move());
             map.erase(bucket_id);
             pool.deallocate(*idx);

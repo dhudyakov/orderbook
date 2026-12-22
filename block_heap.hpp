@@ -20,7 +20,7 @@ template <
         if constexpr (c(1, 0))
             return RawKeyOf<KeyT>{0};
     }())>
-    requires (std::has_single_bit(MAX_ELEMS) && MAX_ELEMS >= std::simd::vec<RawKeyOf<KeyT>>::size())
+    requires (MAX_ELEMS >= 1)
 class BlockHeap
 {
     using RawKey = RawKeyOf<KeyT>;

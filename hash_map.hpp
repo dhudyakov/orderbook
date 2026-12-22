@@ -14,35 +14,35 @@ template <
     uint32_t CAPACITY,
     KeyT EMPTY_KEY,
     KeyT TOMBSTONE>
-    requires (std::has_single_bit(CAPACITY) &&
-              CAPACITY >= std::simd::vec<RawKeyOf<KeyT>>::size() &&
+    requires (CAPACITY >= 1 &&
               to_bits(EMPTY_KEY) != to_bits(TOMBSTONE))
 class SimdBucketHashMap
 {
-    using RawKey   = RawKeyOf<KeyT>;
-    using KeyVec   = std::simd::vec<RawKey>;
+    using RawKey = RawKeyOf<KeyT>;
+    using KeyVec = std::simd::vec<RawKey>;
 
-    static constexpr auto   RAW_EMPTY    = to_bits(EMPTY_KEY);
-    static constexpr auto   RAW_TOMB     = to_bits(TOMBSTONE);
+    static constexpr auto     RAW_EMPTY    = to_bits(EMPTY_KEY);
+    static constexpr auto     RAW_TOMB     = to_bits(TOMBSTONE);
     static constexpr uint32_t LANES        = KeyVec::size();
-    static constexpr uint32_t GROUP_MASK   = (CAPACITY - 1) & ~(LANES - 1);
+    static constexpr uint32_t NUM_GROUPS   = (CAPACITY + LANES - 1) / LANES;
+    static constexpr uint32_t ACTUAL_CAP   = NUM_GROUPS * LANES;
     static constexpr uint32_t INVALID_SLOT = UINT32_MAX;
 
-    alignas(64) KeyT   keys[CAPACITY];
-    alignas(64) ValueT values[CAPACITY]{};
+    alignas(64) KeyT   keys[ACTUAL_CAP];
+    alignas(64) ValueT values[ACTUAL_CAP]{};
 
-    static constexpr uint32_t hash_group(const KeyT &key) 
+    static constexpr uint32_t hash_group(const KeyT &key)
     {
         [[assume(is_valid_key(key))]];
-        if constexpr (GROUP_MASK == 0)
+        if constexpr (NUM_GROUPS == 1)
         {
             return 0;
         }
         else
         {
             uint64_t h = to_bits(key) * 0x9E3779B97F4A7C15ULL;
-            uint32_t group = static_cast<uint32_t>(h >> 32) & GROUP_MASK;
-            [[assume(group < CAPACITY && (group % LANES) == 0)]];
+            uint32_t group = (static_cast<uint32_t>(h >> 32) % NUM_GROUPS) * LANES;
+            [[assume(group < ACTUAL_CAP && (group % LANES) == 0)]];
             return group;
         }
     }
@@ -64,20 +64,22 @@ class SimdBucketHashMap
 
         while (true)
         {
-            [[assume(group < CAPACITY && (group % LANES) == 0)]];
+            [[assume(group < ACTUAL_CAP && (group % LANES) == 0)]];
             KeyVec vkeys = load_group(&keys[group]);
-            
+
             if (auto match = to_bits(vkeys == target); match != 0)
             {
                 uint32_t slot = group + std::countr_zero(match);
-                [[assume(slot < CAPACITY)]];
+                [[assume(slot < ACTUAL_CAP)]];
                 return {slot, std::simd::any_of(vkeys == vempty)};
             }
             if (std::simd::any_of(vkeys == vempty))
             {
                 return {INVALID_SLOT, false};
             }
-            group = (group + LANES) & GROUP_MASK;
+            group += LANES;
+            if (group == ACTUAL_CAP)
+                group = 0;
         }
     }
 
@@ -88,15 +90,14 @@ class SimdBucketHashMap
     }
 
 public:
-
-    SimdBucketHashMap() 
+    SimdBucketHashMap()
     {
-        for (uint32_t i = 0; i < CAPACITY; ++i)
+        for (uint32_t i = 0; i < ACTUAL_CAP; ++i)
         {
             keys[i] = EMPTY_KEY;
         }
     }
-    
+
     std::optional<ValueT> find(const KeyT &key) const noexcept
     {
         auto [slot, _] = find_slot(key);
@@ -118,7 +119,7 @@ public:
         keys[slot] = has_empty ? EMPTY_KEY : TOMBSTONE;
         return out;
     }
-    
+
     template <std::invocable<> Fn>
     ValueT insert(const KeyT &key, Fn &&make_value)
     {
@@ -132,13 +133,13 @@ public:
 
         while (true)
         {
-            [[assume(group < CAPACITY && (group % LANES) == 0)]];
+            [[assume(group < ACTUAL_CAP && (group % LANES) == 0)]];
             KeyVec vkeys = load_group(&keys[group]);
 
             if (auto match = to_bits(vkeys == target); match != 0)
             {
                 uint32_t slot = group + std::countr_zero(match);
-                [[assume(slot < CAPACITY)]];
+                [[assume(slot < ACTUAL_CAP)]];
                 return values[slot];
             }
             if (first_tomb_slot == INVALID_SLOT)
@@ -146,7 +147,7 @@ public:
                 if (auto tomb_mask = to_bits(vkeys == vtomb); tomb_mask != 0)
                 {
                     first_tomb_slot = group + std::countr_zero(tomb_mask);
-                    [[assume(first_tomb_slot < CAPACITY)]];
+                    [[assume(first_tomb_slot < ACTUAL_CAP)]];
                 }
             }
 
@@ -155,18 +156,20 @@ public:
                 uint32_t slot = (first_tomb_slot != INVALID_SLOT)
                                     ? first_tomb_slot
                                     : group + std::countr_zero(empty_mask);
-                [[assume(slot < CAPACITY)]];
+                [[assume(slot < ACTUAL_CAP)]];
                 keys[slot]   = key;
                 values[slot] = std::forward<Fn>(make_value)();
                 return values[slot];
             }
 
-            group = (group + LANES) & GROUP_MASK;
+            group += LANES;
+            if (group == ACTUAL_CAP)
+                group = 0;
             if (group == start_group) [[unlikely]]
             {
                 if (first_tomb_slot != INVALID_SLOT)
                 {
-                    [[assume(first_tomb_slot < CAPACITY)]];
+                    [[assume(first_tomb_slot < ACTUAL_CAP)]];
                     keys[first_tomb_slot]   = key;
                     values[first_tomb_slot] = std::forward<Fn>(make_value)();
                     return values[first_tomb_slot];
@@ -185,7 +188,7 @@ public:
     {
         return insert(key, [&] { return ValueT(std::forward<Args>(args)...); });
     }
-    
+
     bool modify(const KeyT &key, auto &&fn)
     {
         auto [slot, _] = find_slot(key);
@@ -194,5 +197,4 @@ public:
         std::forward<decltype(fn)>(fn)(values[slot]);
         return true;
     }
-
 };

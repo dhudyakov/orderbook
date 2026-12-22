@@ -12,22 +12,20 @@
 #include "../composite_book.hpp"
 
 using TopArray = MaskedArray<24, uint64_t, QuoteData64>;
-using TestSpill = SpillBook<uint64_t, 1, QuoteData64, 1024, std::less<>>;
 
-using InspectBook = Book<uint64_t, 1, QuoteData64, 32, 256, std::less<void>, 8, 22>;
+using TestPool    = BucketPool<1024*1024,uint64_t, QuoteData64>;
+using TestSpill   = SpillBook<TestPool, 1, std::less<>>;
+using InspectBook = Book<TestPool, 1, 24, std::less<void>>;
 
 using InspectL3Book = Level3BookBuilder<
     uint64_t,
+    1ULL,
     uint64_t,
     uint32_t,
     void,
-    131072,
     UINT64_MAX,
     UINT64_MAX - 1,
-    32,
-    1024,
-    16384,
-    64>;
+    32>;
 
 struct InspectOrderMeta
 {
@@ -37,18 +35,17 @@ struct InspectOrderMeta
 
 static_assert(ColumnElem<InspectOrderMeta>);
 
+// In tests/mca_inspect.hpp (the InspectOrderMeta Level3BookBuilder alias):
 using InspectL3MetaBook = Level3BookBuilder<
     uint64_t,
+    1ULL,
     uint64_t,
     uint32_t,
     InspectOrderMeta,
-    131072,
     UINT64_MAX,
     UINT64_MAX - 1,
-    32,
-    1024,
-    16384,
-    64>;
+    32>;
+
 
 
 [[gnu::noinline,gnu::flatten]]
@@ -109,11 +106,12 @@ uint32_t inspect_spill_pop_up_to(TestSpill &spill, TopArray &dst, uint32_t dst_o
     return spill.pop_up_to(dst, dst_offset, max_count);
 }
 
-[[gnu::noinline, gnu::flatten]]
-void inspect_spill_push_front(TestSpill &spill, uint64_t bucket_id, TopArray &top, uint32_t offset, uint32_t count)
+[[gnu::noinline, gnu::flatten, gnu::used]]
+void inspect_spill_push_front(TestSpill &spill, uint64_t bucket_id, TopArray &top, uint32_t offset, uint32_t count) noexcept
 {
     spill.push_front(bucket_id, top, offset, count);
 }
+
 
 [[gnu::noinline, gnu::flatten]]
 void inspect_book_insert(InspectBook &book, uint64_t price, QuoteData64 data)

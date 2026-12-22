@@ -10,10 +10,11 @@
 template <typename PriceT, PriceT TICK_SIZE = 1, typename LevelData, typename Compare>
 void test_spill_book_suite(const char *label)
 {
-    using Book = SpillBook<PriceT, TICK_SIZE, LevelData, 256, Compare>;
+    using Pool = BucketPool<256*1024, PriceT, LevelData>;
+    using Book = SpillBook<Pool, TICK_SIZE, Compare>;
     constexpr uint32_t LANES = Book::BATCH_LANES;
 
-    typename Book::Pool pool;
+    Pool pool;
     Book book(pool);
     assert(book.empty());
 
@@ -200,9 +201,9 @@ void test_spill_book_suite(const char *label)
 template <typename PriceT, typename LevelData>
 void test_shared_pool_both_sides(const char *label)
 {
-    using Pool = BucketPool<PriceT, LevelData, 128>;
-    using AskBook = SpillBook<PriceT, 1, LevelData, 128, std::less<>>;
-    using BidBook = SpillBook<PriceT, 1, LevelData, 128, std::greater<>>;
+    using Pool = BucketPool<256*1024, PriceT, LevelData>;
+    using AskBook = SpillBook<Pool, 1, std::less<>>;
+    using BidBook = SpillBook<Pool, 1, std::greater<>>;
 
     Pool pool;
     AskBook asks(pool);

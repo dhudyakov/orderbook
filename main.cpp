@@ -9,6 +9,7 @@
 
 #include "tests/test_block_heap.hpp"
 #include "tests/test_hash_map.hpp"
+#include "tests/test_slab.hpp"
 #include "tests/test_masked_array.hpp"
 #include "tests/test_spill_book.hpp"
 #include "tests/test_book.hpp"
@@ -19,6 +20,7 @@
 
 int main()
 {
+    test_slab();
     test_block_heap();
     test_hash_map();
     test_masked_array();

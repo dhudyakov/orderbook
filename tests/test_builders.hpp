@@ -11,10 +11,10 @@
 #include "../level2_book_builder.hpp"
 #include "../level3_book_builder.hpp"
 
-template <typename PriceT, uint32_t TOP_CAPACITY = 8, uint32_t MAX_BUCKETS = 128>
+template <typename PriceT, PriceT TICK_SIZE = 1, uint32_t TOP_CAPACITY = 8>
 void test_level2_book_builder(const char *label)
 {
-    Level2BookBuilder<PriceT, TOP_CAPACITY, MAX_BUCKETS> builder;
+    Level2BookBuilder<PriceT, TICK_SIZE, TOP_CAPACITY> builder;
     using Level2Data = decltype(builder)::LevelData;
 
     // 1. Empty & one-sided states
@@ -243,24 +243,18 @@ static_assert(ColumnElem<Level3Order>);
 
 template <
     typename PriceT,
-    uint32_t TOP_CAPACITY = 16,
-    uint32_t MAX_BUCKETS = 128,
-    uint32_t MAX_CHUNKS = 1024,
-    uint32_t CHUNK_CAP = 4>
+    uint32_t TOP_CAPACITY = 16>
 void test_level3_book_builder(const char *label)
 {
     using Builder = Level3BookBuilder<
         PriceT,
+        PriceT{1},
         uint64_t,
         uint32_t,
         void,
-        4096,
         UINT64_MAX,
         UINT64_MAX - 1,
-        TOP_CAPACITY,
-        MAX_BUCKETS,
-        MAX_CHUNKS,
-        CHUNK_CAP>;
+        TOP_CAPACITY>;
 
     Builder builder;
 
@@ -271,15 +265,18 @@ void test_level3_book_builder(const char *label)
     auto collect_orders = [&](const Level3Queue &q)
     {
         std::vector<Level3Order> out;
-        builder.for_each_order(q, [&](uint64_t id, uint32_t qty) 
-        { 
-            out.push_back(Level3Order{id, qty}); 
+        builder.for_each_order(q, [&](uint64_t id, uint32_t qty)
+        {
+            out.push_back(Level3Order{id, qty});
         });
         return out;
     };
 
-    // 1. Multi-chunk FIFO order queue at a single price level (CHUNK_CAP = 4 -> 10 orders = 3 chunks)
-    for (uint64_t id = 1; id <= 10; ++id)
+    constexpr uint64_t CAP = Builder::ChunkType::max_size();
+    constexpr uint64_t N   = CAP * 2 + 2; // spans 3 chunks: [1..CAP], [CAP+1..2*CAP], [2*CAP+1..2*CAP+2]
+
+    // 1. Multi-chunk FIFO order queue at a single price level
+    for (uint64_t id = 1; id <= N; ++id)
     {
         builder.on_bid_add(id, PriceT{100}, uint32_t(id * 10));
     }
@@ -290,29 +287,33 @@ void test_level3_book_builder(const char *label)
         auto q = builder.best_bid_queue();
         assert(q.head != q.tail); // spanned multiple chunks
         auto orders = collect_orders(q);
-        assert(orders.size() == 10);
-        for (uint64_t id = 1; id <= 10; ++id)
+        assert(orders.size() == N);
+        for (uint64_t id = 1; id <= N; ++id)
         {
             assert((orders[id - 1] == Level3Order{id, uint32_t(id * 10)}));
         }
     }
 
     // 2. In-place modify preserves FIFO order across chunks
-    builder.on_modify(5, [](uint32_t &qty) { qty = 25; });
+    builder.on_modify(CAP + 1, [](uint32_t &qty) { qty = 25; });
     {
         auto orders = collect_orders(builder.best_bid_queue());
-        assert(orders.size() == 10);
-        assert((orders[4] == Level3Order{5, 25}));
+        assert(orders.size() == N);
+        assert((orders[CAP] == Level3Order{CAP + 1, 25}));
     }
 
-    // 3. Cancel entire middle chunk (orders 5, 6, 7, 8) -> unlinks interior chunk cleanly
-    builder.on_bid_cancel(5, PriceT{100});
-    builder.on_bid_cancel(6, PriceT{100});
-    builder.on_bid_cancel(7, PriceT{100});
-    builder.on_bid_cancel(8, PriceT{100});
+    // 3. Cancel entire middle chunk ([CAP + 1 .. 2 * CAP]) -> unlinks interior chunk cleanly
+    for (uint64_t id = CAP + 1; id <= CAP * 2; ++id)
+    {
+        builder.on_bid_cancel(id, PriceT{100});
+    }
     {
         auto orders = collect_orders(builder.best_bid_queue());
-        std::vector<Level3Order> expected = {{1, 10}, {2, 20}, {3, 30}, {4, 40}, {9, 90}, {10, 100}};
+        std::vector<Level3Order> expected;
+        for (uint64_t id = 1; id <= CAP; ++id)
+            expected.push_back(Level3Order{id, uint32_t(id * 10)});
+        expected.push_back(Level3Order{CAP * 2 + 1, uint32_t((CAP * 2 + 1) * 10)});
+        expected.push_back(Level3Order{CAP * 2 + 2, uint32_t((CAP * 2 + 2) * 10)});
         assert(orders == expected);
     }
 
@@ -326,16 +327,21 @@ void test_level3_book_builder(const char *label)
     assert(builder.best_bid_price() == PriceT{100});
     {
         auto orders = collect_orders(builder.best_bid_queue());
-        std::vector<Level3Order> expected = {
-            {3, 30}, {4, 40}, {9, 90}, {10, 100}, {1, 15}};
+        std::vector<Level3Order> expected;
+        for (uint64_t id = 3; id <= CAP; ++id)
+            expected.push_back(Level3Order{id, uint32_t(id * 10)});
+        expected.push_back(Level3Order{CAP * 2 + 1, uint32_t((CAP * 2 + 1) * 10)});
+        expected.push_back(Level3Order{CAP * 2 + 2, uint32_t((CAP * 2 + 2) * 10)});
+        expected.push_back(Level3Order{1, 15u});
         assert(orders == expected);
     }
 
     // Cancel remaining bid orders -> bids become empty
-    for (uint64_t id : {3ULL, 4ULL, 9ULL, 10ULL, 1ULL})
-    {
+    for (uint64_t id = 3; id <= CAP; ++id)
         builder.on_bid_cancel(id, PriceT{100});
-    }
+    builder.on_bid_cancel(CAP * 2 + 1, PriceT{100});
+    builder.on_bid_cancel(CAP * 2 + 2, PriceT{100});
+    builder.on_bid_cancel(1, PriceT{100});
     assert(builder.bids_empty());
 
     // 5. Ask add, modify, replace, and cancel
@@ -493,16 +499,13 @@ void test_matching_sweep_suite(const char *label)
 {
     using Builder = Level3BookBuilder<
         PriceT,
+        PriceT{1},
         uint64_t,
         uint32_t,
         void,
-        4096,
         UINT64_MAX,
         UINT64_MAX - 1,
-        TOP_CAPACITY,
-        MAX_BUCKETS,
-        MAX_CHUNKS,
-        CHUNK_CAP>;
+        TOP_CAPACITY>;
 
     struct FillRecord
     {
@@ -547,27 +550,32 @@ void test_matching_sweep_suite(const char *label)
     b.on_modify(2, [](uint32_t &qty) { qty = 30; });
     assert((collect_orders(b, b.best_ask_queue()) == std::vector<Level3Order>{{2, 30}}));
 
-    // 3. Multi-chunk FIFO sweep at single price level (CHUNK_CAP = 4 -> 6 orders = 2 chunks)
-    b.on_ask_add(4, PriceT{105}, 10u);
-    b.on_ask_add(5, PriceT{105}, 20u);
-    b.on_ask_add(6, PriceT{105}, 15u);
-    b.on_ask_add(7, PriceT{105}, 25u);
-    b.on_ask_add(8, PriceT{105}, 40u);
+    // 3. Multi-chunk FIFO sweep at single price level (CHUNK_CAP + 2 orders -> 2 chunks)
+    constexpr uint64_t CAP = Builder::ChunkType::max_size();
+    for (uint64_t id = 4; id <= CAP + 1; ++id)
+    {
+        b.on_ask_add(id, PriceT{105}, 10u);
+    }
+    b.on_ask_add(CAP + 2, PriceT{105}, 25u);
+    b.on_ask_add(CAP + 3, PriceT{105}, 40u);
 
     fills.clear();
-    assert(b.submit_bid(9, PriceT{105}, 85u, record_fill) == 0);
-    assert(fills.size() == 5);
+    // Fills order 2 (30) + orders [4 .. CAP + 1] ((CAP - 2) * 10) + 10 of order (CAP + 2)
+    uint32_t sweep_qty = 30u + static_cast<uint32_t>(CAP - 2) * 10u + 10u;
+    assert(b.submit_bid(999, PriceT{105}, sweep_qty, record_fill) == 0);
+    assert(fills.size() == CAP);
     assert(fills[0].resting_id == 2 && fills[0].qty == 30);
-    assert(fills[1].resting_id == 4 && fills[1].qty == 10);
-    assert(fills[2].resting_id == 5 && fills[2].qty == 20);
-    assert(fills[3].resting_id == 6 && fills[3].qty == 15);
-    assert(fills[4].resting_id == 7 && fills[4].qty == 10);
-    assert((collect_orders(b, b.best_ask_queue()) == std::vector<Level3Order>{{7, 15}, {8, 40}}));
+    for (uint64_t i = 1; i <= CAP - 2; ++i)
+    {
+        assert(fills[i].resting_id == 3 + i && fills[i].qty == 10);
+    }
+    assert(fills[CAP - 1].resting_id == CAP + 2 && fills[CAP - 1].qty == 10);
+    assert((collect_orders(b, b.best_ask_queue()) == std::vector<Level3Order>{{CAP + 2, 15}, {CAP + 3, 40}}));
 
-    // Fully filled orders (2, 4, 5, 6) must be gone from order_map_
+    // Fully filled orders (2, 4) must be gone from order_map_
     b.on_modify(2, [](uint32_t &qty) { qty = 999; });
     b.on_ask_cancel(4, PriceT{105});
-    assert((collect_orders(b, b.best_ask_queue()) == std::vector<Level3Order>{{7, 15}, {8, 40}}));
+    assert((collect_orders(b, b.best_ask_queue()) == std::vector<Level3Order>{{CAP + 2, 15}, {CAP + 3, 40}}));
 
     // 4. Multi-level sweep across TopOfBook and SpillBook (TOP_CAPACITY = 16 -> add 20 levels)
     for (uint32_t i = 0; i < 20; ++i)
@@ -578,7 +586,7 @@ void test_matching_sweep_suite(const char *label)
     }
 
     fills.clear();
-    // Consumes 105 (55), 106 (10), 107 (10), 108 (10), 109 (10), 110 (10) = 105 total; 15 rests as bid @ 110
+    // Consumes remaining 105 (10), 106 (10), 107 (10), 108 (10), 109 (10), 110 (10) = 60 total; 15 rests as bid @ 110
     uint32_t rem = b.submit_bid(200, PriceT{110}, 120u, record_fill);
     assert(rem == 15);
     assert(fills.size() == 7);
@@ -634,16 +642,13 @@ void test_level3_order_meta_suite()
 {
     using Builder = Level3BookBuilder<
         uint64_t,
+        1ULL,
         uint64_t,
         uint32_t,
-        TestOrderMeta,
-        4096,
+        TestOrderMeta, // (or void in test_prorata_sweep_suite)
         UINT64_MAX,
         UINT64_MAX - 1,
-        16,
-        128,
-        1024,
-        4>;
+        16>;
 
     struct OrderSnapshot
     {
@@ -741,7 +746,7 @@ void test_prorata_sweep_suite()
 
     // 1. Proportional floor + largest-remaining dust rounding
     {
-        Level3BookBuilder<uint64_t, uint64_t, uint32_t, void, 16, UINT64_MAX, UINT64_MAX - 1, 16, 64, 256, 4> b;
+        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, void, UINT64_MAX, UINT64_MAX - 1, 16> b;
         b.on_ask_add(1, 100, 25);
         b.on_ask_add(2, 100, 30);
         b.on_ask_add(3, 100, 30);
@@ -771,7 +776,7 @@ void test_prorata_sweep_suite()
 
     // 2. Multi-level sweep (full wipeout of level 100 + partial pro-rata on level 101)
     {
-        Level3BookBuilder<uint64_t, uint64_t, uint32_t, void, 16, UINT64_MAX, UINT64_MAX - 1, 16, 64, 256, 4> b;
+        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, void, UINT64_MAX, UINT64_MAX - 1, 16> b;
         b.on_ask_add(1, 100, 10);
         b.on_ask_add(2, 100, 20);
         b.on_ask_add(3, 101, 40);
@@ -794,7 +799,7 @@ void test_prorata_sweep_suite()
     // 3. Deep-level (> 256 orders) threshold binary search path + OrderMeta
     {
         struct Meta { uint32_t tag = 0; };
-        Level3BookBuilder<uint64_t, uint64_t, uint32_t, Meta, 1024, UINT64_MAX, UINT64_MAX - 1, 16, 64, 16, 64> b;
+        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, Meta, UINT64_MAX, UINT64_MAX - 1, 16> b;
 
         for (uint32_t i = 0; i < 300; ++i)
             b.on_ask_add(i + 1, 500, (i < 100) ? 20u : 10u, Meta{i + 1});
@@ -819,11 +824,11 @@ void test_prorata_sweep_suite()
 
 void test_builders()
 {
-    test_level2_book_builder<uint64_t, 16, 128>("Level2BookBuilder<uint64_t, 16, 128>");
-    test_level2_book_builder<uint32_t, 16, 128>("Level2BookBuilder<uint32_t, 16, 128>");
+    test_level2_book_builder<uint64_t, 1, 16>("Level2BookBuilder<uint64_t, 16>");
+    test_level2_book_builder<uint32_t, 1, 16>("Level2BookBuilder<uint32_t, 16>");
 
-    test_level3_book_builder<uint64_t, 16, 128, 1024, 4>("Level3BookBuilder<uint64_t, 16, 128, 1024, 4>");
-    test_level3_book_builder<uint32_t, 16, 128, 1024, 4>("Level3BookBuilder<uint32_t, 16, 128, 1024, 4>");
+    test_level3_book_builder<uint64_t, 16>("Level3BookBuilder<uint64_t, 16>");
+    test_level3_book_builder<uint32_t, 16>("Level3BookBuilder<uint32_t, 16>");
     test_level3_order_meta_suite();
 
     test_matching_sweep_suite<uint64_t>("uint64_t price, multi-chunk & spill sweep");

@@ -20,22 +20,19 @@ struct Overloaded : Ts...
 
 template <
     std::unsigned_integral PriceT,
+    PriceT TICK_SIZE,
     IndexableKey OrderIdT,
     std::unsigned_integral QtyT,
-    typename OrderMeta = void,
-    uint32_t MAX_ORDER_SLOTS = 65536,
-    OrderIdT EMPTY_ORDER_ID = std::numeric_limits<OrderIdT>::max(),
-    OrderIdT TOMBSTONE_ORDER_ID = std::numeric_limits<OrderIdT>::max() - 1,
-    uint32_t TOP_CAPACITY = 32,
-    uint32_t MAX_BUCKETS = 1024,
-    uint32_t MAX_CHUNKS = 16384,
-    uint32_t CHUNK_CAP = 64,
-    uint32_t MAX_SPILL = MaskedArrayStorage<TOP_CAPACITY, PriceT, Level3Queue>::MAX_BATCH_LANES,
-    uint32_t REFILL_THRESHOLD = (TOP_CAPACITY > MAX_SPILL + 2) ? (TOP_CAPACITY - MAX_SPILL - 2) : 0>
-    requires((std::is_void_v<OrderMeta> || ColumnElem<OrderMeta>) &&
-             CHUNK_CAP >= 1 && CHUNK_CAP <= 64 &&
-             (MAX_ORDER_SLOTS & (MAX_ORDER_SLOTS - 1)) == 0 &&
-             EMPTY_ORDER_ID != TOMBSTONE_ORDER_ID)
+    typename OrderMeta,
+    OrderIdT EMPTY_ORDER_ID,
+    OrderIdT TOMBSTONE_ORDER_ID,
+    uint32_t TOP_CAPACITY>
+    requires (FastSimdElem<PriceT> &&
+              TICK_SIZE >= 1 &&
+              (TICK_SIZE << 6) < (1ULL << 52) &&
+              (std::is_void_v<OrderMeta> || ColumnElem<OrderMeta>) &&
+              EMPTY_ORDER_ID != TOMBSTONE_ORDER_ID &&
+              TOP_CAPACITY >= 1)
 class Level3BookBuilder
 {
 public:
@@ -43,11 +40,13 @@ public:
         std::is_void_v<OrderMeta>,
         std::tuple<uint32_t>,
         std::tuple<uint32_t, OrderMeta>>;
-    using OrderMap = SimdBucketHashMap<OrderIdT, MapValue, MAX_ORDER_SLOTS, EMPTY_ORDER_ID, TOMBSTONE_ORDER_ID>;
-    using LevelPool = BucketPool<PriceT, Level3Queue, MAX_BUCKETS>;
-    using AskBook = Book<PriceT, 1, Level3Queue, TOP_CAPACITY, MAX_BUCKETS, std::less<>, MAX_SPILL, REFILL_THRESHOLD>;
-    using BidBook = Book<PriceT, 1, Level3Queue, TOP_CAPACITY, MAX_BUCKETS, std::greater<>, MAX_SPILL, REFILL_THRESHOLD>;
-    using Orders = ChunkPool<MAX_CHUNKS, CHUNK_CAP, OrderIdT, QtyT>;
+
+    using LevelPool = BucketPool<256 * 1024, PriceT, Level3Queue>;
+    using AskBook   = Book<LevelPool, TICK_SIZE, TOP_CAPACITY, std::less<void>>;
+    using BidBook   = Book<LevelPool, TICK_SIZE, TOP_CAPACITY, std::greater<void>>;
+    using Orders    = ChunkPool<256 * 1024, 64, OrderIdT, QtyT>;
+    using ChunkType = typename Orders::value_type;
+    using OrderMap  = SimdBucketHashMap<OrderIdT, MapValue, Orders::max_size() * ChunkType::max_size() * 2, EMPTY_ORDER_ID, TOMBSTONE_ORDER_ID>;
 
 private:
     LevelPool level_pool;
@@ -58,12 +57,12 @@ private:
 
     static constexpr uint32_t pack_handle(uint32_t chunk_idx, uint32_t slot)
     {
-        return chunk_idx * CHUNK_CAP + slot;
+        return chunk_idx * ChunkType::max_size() + slot;
     }
 
     static constexpr std::pair<uint32_t, uint32_t> unpack_handle(uint32_t handle) noexcept
     {
-        return {handle / CHUNK_CAP, handle % CHUNK_CAP};
+        return {handle / ChunkType::max_size(), handle % ChunkType::max_size()};
     }
 
     template <typename BookT>
@@ -350,7 +349,11 @@ public:
 
                 };
 
-                using Entry = std::conditional_t<(SEQ_BITS + std::bit_width(CHUNK_CAP - 1) + std::bit_width(MAX_CHUNKS - 1) <= 32), PackedDustEntry, WideDustEntry>;
+                using Entry = std::conditional_t<
+                    (SEQ_BITS + std::bit_width(ChunkType::max_size() - 1u) + std::bit_width(Orders::max_size() - 1uz) <= 32uz),
+                    PackedDustEntry,
+                    WideDustEntry>;
+
 
                 [[indeterminate]] Entry buf[STACK_CAP];
                 uint32_t n = 0;

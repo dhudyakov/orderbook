@@ -22,6 +22,16 @@ struct Avx512Ops<8>
     static __m512i zero() noexcept { return _mm512_setzero_si512(); }
     static __m512i all_ones() noexcept { return _mm512_set1_epi64(-1LL); }
     static __m512i iota() noexcept { return _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7); }
+    
+    template <std::convertible_to<uint64_t>... Ts>
+        requires (sizeof...(Ts) == 8uz)
+    static __m512i set(Ts... e) noexcept
+    {
+        return [&]<size_t... Is>(std::index_sequence<Is...>) noexcept
+        {
+            return _mm512_set_epi64(static_cast<long long>(static_cast<uint64_t>(e...[7uz - Is]))...);
+        }(std::make_index_sequence<8uz>{});
+    }
 
     static __m512i set(uint64_t v) noexcept { return _mm512_set1_epi64(v); }
     static __m512i set(MaskT k, uint64_t v) noexcept { return _mm512_maskz_set1_epi64(k, v); }
@@ -68,6 +78,9 @@ struct Avx512Ops<8>
 
     static MaskT cmpeq(__m512i a, __m512i b) noexcept { return _mm512_cmpeq_epu64_mask(a, b); }
     static MaskT cmpeq(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpeq_epu64_mask(k, a, b); }
+
+    static MaskT cmpne(__m512i a, __m512i b) noexcept { return _mm512_cmpneq_epu64_mask(a, b); }
+    static MaskT cmpne(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpneq_epu64_mask(k, a, b); }
 
     static MaskT cmple(__m512i a, __m512i b) noexcept { return _mm512_cmple_epu64_mask(a, b); }
     static MaskT cmple(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmple_epu64_mask(k, a, b); }
@@ -173,6 +186,16 @@ struct Avx512Ops<4>
     static __m512i all_ones() noexcept { return _mm512_set1_epi32(-1); }
     static __m512i iota() noexcept { return _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15); }
 
+    template <std::convertible_to<uint32_t>... Ts>
+        requires (sizeof...(Ts) == 16uz)
+    static __m512i set(Ts... e) noexcept
+    {
+        return [&]<size_t... Is>(std::index_sequence<Is...>) noexcept
+        {
+            return _mm512_set_epi32(static_cast<int>(static_cast<uint32_t>(e...[15uz - Is]))...);
+        }(std::make_index_sequence<16uz>{});
+    }
+    
     static __m512i set(uint32_t v) noexcept { return _mm512_set1_epi32(v); }
     static __m512i set(MaskT k, uint32_t v) noexcept { return _mm512_maskz_set1_epi32(k, v); }
     static __m512i set(__m512i src, MaskT k, uint32_t v) noexcept { return _mm512_mask_set1_epi32(src, k, v); }
@@ -218,6 +241,9 @@ struct Avx512Ops<4>
 
     static MaskT cmpeq(__m512i a, __m512i b) noexcept { return _mm512_cmpeq_epu32_mask(a, b); }
     static MaskT cmpeq(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpeq_epu32_mask(k, a, b); }
+
+    static MaskT cmpne(__m512i a, __m512i b) noexcept { return _mm512_cmpneq_epu32_mask(a, b); }
+    static MaskT cmpne(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpneq_epu32_mask(k, a, b); }
 
     static MaskT cmple(__m512i a, __m512i b) noexcept { return _mm512_cmple_epu32_mask(a, b); }
     static MaskT cmple(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmple_epu32_mask(k, a, b); }
@@ -328,6 +354,13 @@ struct Avx512Ops<2>
             15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
     }
 
+    template <std::convertible_to<uint16_t>... Ts>
+        requires (sizeof...(Ts) == 32uz)
+    static __m512i set(Ts... e) noexcept
+    {
+        return _mm512_setr_epi16(static_cast<short>(static_cast<uint16_t>(e))...);
+    }
+
     static __m512i set(uint16_t v) noexcept { return _mm512_set1_epi16(v); }
     static __m512i set(MaskT k, uint16_t v) noexcept { return _mm512_maskz_set1_epi16(k, v); }
     static __m512i set(__m512i src, MaskT k, uint16_t v) noexcept { return _mm512_mask_set1_epi16(src, k, v); }
@@ -362,6 +395,9 @@ struct Avx512Ops<2>
 
     static MaskT cmpeq(__m512i a, __m512i b) noexcept { return _mm512_cmpeq_epu16_mask(a, b); }
     static MaskT cmpeq(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpeq_epu16_mask(k, a, b); }
+
+    static MaskT cmpne(__m512i a, __m512i b) noexcept { return _mm512_cmpneq_epu16_mask(a, b); }
+    static MaskT cmpne(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpneq_epu16_mask(k, a, b); }
 
     static MaskT cmple(__m512i a, __m512i b) noexcept { return _mm512_cmple_epu16_mask(a, b); }
     static MaskT cmple(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmple_epu16_mask(k, a, b); }
@@ -423,6 +459,13 @@ struct Avx512Ops<1>
             15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0);
     }
 
+    template <std::convertible_to<uint8_t>... Ts>
+        requires (sizeof...(Ts) == 64uz)
+    static __m512i set(Ts... e) noexcept
+    {
+        return _mm512_setr_epi8(static_cast<char>(static_cast<uint8_t>(e))...);
+    }
+
     static __m512i set(uint8_t v) noexcept { return _mm512_set1_epi8(v); }
     static __m512i set(MaskT k, uint8_t v) noexcept { return _mm512_maskz_set1_epi8(k, v); }
     static __m512i set(__m512i src, MaskT k, uint8_t v) noexcept { return _mm512_mask_set1_epi8(src, k, v); }
@@ -449,6 +492,9 @@ struct Avx512Ops<1>
 
     static MaskT cmpeq(__m512i a, __m512i b) noexcept { return _mm512_cmpeq_epu8_mask(a, b); }
     static MaskT cmpeq(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpeq_epu8_mask(k, a, b); }
+
+    static MaskT cmpne(__m512i a, __m512i b) noexcept { return _mm512_cmpneq_epu8_mask(a, b); }
+    static MaskT cmpne(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpneq_epu8_mask(k, a, b); }
 
     static MaskT cmple(__m512i a, __m512i b) noexcept { return _mm512_cmple_epu8_mask(a, b); }
     static MaskT cmple(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmple_epu8_mask(k, a, b); }

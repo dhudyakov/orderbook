@@ -17,7 +17,6 @@ struct VenueSpec
 {
     using Price = PriceT;
     static constexpr PriceT tick_size = TICK_SIZE;
-    static constexpr uint32_t max_buckets = MAX_BUCKETS;
 };
 
 template <size_t N, uint32_t CHUNKS, typename ElemT, typename Fn>
@@ -85,16 +84,9 @@ private:
 
     static constexpr Compare comp{};
 
-    static constexpr uint32_t MIN_REFILL = (TOP_SIZE > 1) ? (TOP_SIZE - 1) : 1;
-
     template <typename VenuePriceT>
-    static constexpr uint32_t TOTAL_BUCKETS_FOR = std::bit_ceil(std::max(
-        ((std::same_as<typename Specs::Price, VenuePriceT> ? Specs::max_buckets : 0U) + ...),
-        32U));
+    using SharedPool = BucketPool<1024 * 1024, VenuePriceT, QtyT>;
 
-    template <typename VenuePriceT>
-    using SharedPool = BucketPool<VenuePriceT, QtyT, TOTAL_BUCKETS_FOR<VenuePriceT>>;
-    
     static consteval std::meta::info make_pools_tuple()
     {
         std::vector<std::meta::info> pools;
@@ -111,17 +103,17 @@ private:
 
     template <typename Spec>
     static constexpr uint32_t VENUE_MAX_SPILL = SpillBook<
-        typename Spec::Price,
+        SharedPool<typename Spec::Price>,
         Spec::tick_size,
-        QtyT,
-        TOTAL_BUCKETS_FOR<typename Spec::Price>,
         Compare>::BATCH_LANES;
 
     template <typename Spec>
     static constexpr uint32_t VENUE_TOP_CAP = []() consteval
     {
-        constexpr uint32_t lanes = RegTraits<typename Spec::Price>::LANES;
-        return ((TOP_SIZE + VENUE_MAX_SPILL<Spec> + lanes - 1) / lanes) * lanes;
+        constexpr uint32_t lanes    = RegTraits<typename Spec::Price>::LANES;
+        constexpr uint32_t min_regs = (sizeof(typename Spec::Price) == 8) ? 3u : 2u;
+        constexpr uint32_t min_cap  = std::max(min_regs * lanes, TOP_SIZE + VENUE_MAX_SPILL<Spec> - 1);
+        return ((min_cap + lanes - 1) / lanes) * lanes;
     }();
 
 
@@ -130,15 +122,11 @@ private:
 
     template <typename Spec>
     using VenueBook = BasicBook<
-        typename Spec::Price,
+        SharedPool<typename Spec::Price>,
         Spec::tick_size,
         StoragePtr,
-        QtyT,
         VENUE_TOP_CAP<Spec>,
-        TOTAL_BUCKETS_FOR<typename Spec::Price>,
-        Compare,
-        VENUE_MAX_SPILL<Spec>,
-        MIN_REFILL>;
+        Compare>;
 
 
     using TopStoragesLayout = StructTuple<VenueTopStorage<Specs>...>;
