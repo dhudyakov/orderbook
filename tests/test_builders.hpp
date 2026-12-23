@@ -11,10 +11,10 @@
 #include "../level2_book_builder.hpp"
 #include "../level3_book_builder.hpp"
 
-template <typename PriceT, PriceT TICK_SIZE = 1, uint32_t TOP_CAPACITY = 8>
+template <typename PriceT, PriceT TICK_SIZE = 1, uint32_t MIN_LEVELS = 8>
 void test_level2_book_builder(const char *label)
 {
-    Level2BookBuilder<PriceT, TICK_SIZE, TOP_CAPACITY> builder;
+    Level2BookBuilder<PriceT, TICK_SIZE, MIN_LEVELS, 256> builder;
     using Level2Data = decltype(builder)::LevelData;
 
     // 1. Empty & one-sided states
@@ -243,18 +243,21 @@ static_assert(ColumnElem<Level3Order>);
 
 template <
     typename PriceT,
-    uint32_t TOP_CAPACITY = 16>
+    PriceT TICK_SIZE = 1, 
+    uint32_t MIN_LEVELS = 16>
 void test_level3_book_builder(const char *label)
 {
     using Builder = Level3BookBuilder<
         PriceT,
-        PriceT{1},
+        TICK_SIZE,
         uint64_t,
         uint32_t,
         void,
         UINT64_MAX,
         UINT64_MAX - 1,
-        TOP_CAPACITY>;
+        MIN_LEVELS,
+        256,
+        16384>;
 
     Builder builder;
 
@@ -489,23 +492,27 @@ void test_level3_book_builder(const char *label)
     std::print("[PASS] {}\n", label);
 }
 
+
 template <
     std::unsigned_integral PriceT = uint64_t,
-    uint32_t TOP_CAPACITY = 16,
-    uint32_t MAX_BUCKETS = 128,
-    uint32_t MAX_CHUNKS = 1024,
-    uint32_t CHUNK_CAP = 4>
+    PriceT TICK_SIZE = 1, 
+    uint32_t MIN_LEVELS = 16,
+    size_t MAX_LEVELS = 128,
+    size_t MAX_ORDERS = 65536>
 void test_matching_sweep_suite(const char *label)
 {
     using Builder = Level3BookBuilder<
         PriceT,
-        PriceT{1},
+        TICK_SIZE,
         uint64_t,
         uint32_t,
         void,
         UINT64_MAX,
         UINT64_MAX - 1,
-        TOP_CAPACITY>;
+        MIN_LEVELS,
+        MAX_LEVELS,
+        MAX_ORDERS>;
+
 
     struct FillRecord
     {
@@ -648,7 +655,9 @@ void test_level3_order_meta_suite()
         TestOrderMeta, // (or void in test_prorata_sweep_suite)
         UINT64_MAX,
         UINT64_MAX - 1,
-        16>;
+        16,
+        128,
+        65536>;
 
     struct OrderSnapshot
     {
@@ -746,7 +755,8 @@ void test_prorata_sweep_suite()
 
     // 1. Proportional floor + largest-remaining dust rounding
     {
-        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, void, UINT64_MAX, UINT64_MAX - 1, 16> b;
+        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, void, UINT64_MAX, UINT64_MAX - 1, 16, 128, 65536> b;
+
         b.on_ask_add(1, 100, 25);
         b.on_ask_add(2, 100, 30);
         b.on_ask_add(3, 100, 30);
@@ -776,7 +786,7 @@ void test_prorata_sweep_suite()
 
     // 2. Multi-level sweep (full wipeout of level 100 + partial pro-rata on level 101)
     {
-        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, void, UINT64_MAX, UINT64_MAX - 1, 16> b;
+        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, void, UINT64_MAX, UINT64_MAX - 1, 16, 128, 65536> b;
         b.on_ask_add(1, 100, 10);
         b.on_ask_add(2, 100, 20);
         b.on_ask_add(3, 101, 40);
@@ -799,7 +809,7 @@ void test_prorata_sweep_suite()
     // 3. Deep-level (> 256 orders) threshold binary search path + OrderMeta
     {
         struct Meta { uint32_t tag = 0; };
-        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, Meta, UINT64_MAX, UINT64_MAX - 1, 16> b;
+        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, Meta, UINT64_MAX, UINT64_MAX - 1, 16, 128, 65536> b;
 
         for (uint32_t i = 0; i < 300; ++i)
             b.on_ask_add(i + 1, 500, (i < 100) ? 20u : 10u, Meta{i + 1});
@@ -824,13 +834,13 @@ void test_prorata_sweep_suite()
 
 void test_builders()
 {
-    test_level2_book_builder<uint64_t, 1, 16>("Level2BookBuilder<uint64_t, 16>");
-    test_level2_book_builder<uint32_t, 1, 16>("Level2BookBuilder<uint32_t, 16>");
+    test_level2_book_builder<uint64_t, 1>("Level2BookBuilder<uint64_t, 16>");
+    test_level2_book_builder<uint32_t, 1>("Level2BookBuilder<uint32_t, 16>");
 
-    test_level3_book_builder<uint64_t, 16>("Level3BookBuilder<uint64_t, 16>");
-    test_level3_book_builder<uint32_t, 16>("Level3BookBuilder<uint32_t, 16>");
+    test_level3_book_builder<uint64_t, 1>("Level3BookBuilder<uint64_t, 16>");
+    test_level3_book_builder<uint32_t, 1>("Level3BookBuilder<uint32_t, 16>");
     test_level3_order_meta_suite();
 
-    test_matching_sweep_suite<uint64_t>("uint64_t price, multi-chunk & spill sweep");
+    test_matching_sweep_suite<uint64_t, 1>("uint64_t price, multi-chunk & spill sweep");
     test_prorata_sweep_suite();
 }

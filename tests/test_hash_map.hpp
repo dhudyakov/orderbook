@@ -60,27 +60,38 @@ void run_map_suite(const char *label)
     Map map;
     std::unordered_map<RawKey, uint32_t> ref;
 
+    auto lookup = [&](KeyT k) -> std::optional<uint32_t>
+    {
+        std::optional<uint32_t> out;
+        map.find(k, [&](uint32_t v) { out = v; });
+        return out;
+    };
+
     // 1. Boundary keys & double-erase safety
     RawKey k_zero = 0;
     RawKey k_one = 1;
     if (valid_raw(k_zero))
     {
-        assert(!map.find(make_key(k_zero)).has_value());
+        assert(!lookup(make_key(k_zero)).has_value());
         map.insert(make_key(k_zero), 100);
-        assert(map.find(make_key(k_zero)) == 100);
+        assert(lookup(make_key(k_zero)) == 100);
         map.insert(make_key(k_zero), 101); // leaves existing value untouched
-        assert(map.find(make_key(k_zero)) == 100);
-        map.erase(make_key(k_zero));
-        map.erase(make_key(k_zero));
-        assert(!map.find(make_key(k_zero)).has_value());
+        assert(lookup(make_key(k_zero)) == 100);
+
+        uint32_t erased_val = 0;
+        assert(map.erase(make_key(k_zero), [&](uint32_t v) { erased_val = v; }));
+        assert(erased_val == 100);
+        assert(!map.erase(make_key(k_zero)));
+        assert(!lookup(make_key(k_zero)).has_value());
     }
     if (valid_raw(k_one))
     {
         map.insert(make_key(k_one), 202);
-        assert(map.find(make_key(k_one)) == 202);
-        map.erase(make_key(k_one));
-        assert(!map.find(make_key(k_one)).has_value());
+        assert(lookup(make_key(k_one)) == 202);
+        assert(map.erase(make_key(k_one)));
+        assert(!lookup(make_key(k_one)).has_value());
     }
+
 
     // 2. Group overflow + tombstone recycling + in-place update without duplicates
     std::vector<RawKey> seq_keys;
@@ -109,14 +120,15 @@ void run_map_suite(const char *label)
     }
     for (const auto &[rk, rv] : ref)
     {
-        assert(map.find(make_key(rk)) == rv);
+        assert(lookup(make_key(rk)) == rv);
     }
     for (uint32_t i = 1; i < seq_keys.size(); i += 2)
     {
-        map.erase(make_key(seq_keys[i]));
-        assert(!map.find(make_key(seq_keys[i])).has_value());
+        assert(map.erase(make_key(seq_keys[i])));
+        assert(!lookup(make_key(seq_keys[i])).has_value());
     }
     ref.clear();
+
 
     // 3. 50,000-step randomized differential fuzzing
     std::mt19937_64 rng(9001);
@@ -155,21 +167,21 @@ void run_map_suite(const char *label)
             auto it = ref.find(rk);
             std::optional<uint32_t> expected = (it == ref.end()) ? std::nullopt : std::optional<uint32_t>{it->second};
 
-            assert(map.find(make_key(rk)) == expected);
+            assert(lookup(make_key(rk)) == expected);
         }
 
         if ((step & 255) == 0)
         {
             for (const auto &[k, v] : ref)
             {
-                assert(map.find(make_key(k)) == v);
+                assert(lookup(make_key(k)) == v);
             }
         }
     }
 
     for (const auto &[k, v] : ref)
     {
-        assert(map.find(make_key(k)) == v);
+        assert(lookup(make_key(k)) == v);
     }
 
     std::println("[PASS] {}", label);

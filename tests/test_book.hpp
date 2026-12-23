@@ -13,7 +13,7 @@
 template <typename PriceT, PriceT TICK_SIZE, typename LevelData, uint32_t TOP_CAP, typename Compare>
 void test_book_suite(const char *label)
 {
-    using Pool = BucketPool<256*1024,PriceT, LevelData>;
+    using Pool = BucketPool<256, PriceT, LevelData>;
     using OrderBook = Book<Pool, TICK_SIZE, TOP_CAP, Compare>;
 
 
@@ -185,7 +185,7 @@ void test_book_suite(const char *label)
     std::println("[PASS] {}", label);
 }
 
-template <typename PriceT, typename LevelData, uint32_t TOP_CAP, typename Compare>
+template <typename PriceT, typename LevelData, uint32_t MIN_LEVELS, typename Compare>
 void run_book_ticks(std::string_view base_label)
 {
     auto exchange_ticks = []() consteval
@@ -211,20 +211,38 @@ void run_book_ticks(std::string_view base_label)
 
     template for (constexpr PriceT TICK : exchange_ticks())
     {
-        auto label = std::format("{} [tick={}]", base_label, TICK);
-        test_book_suite<PriceT, TICK, LevelData, TOP_CAP, Compare>(label.c_str());
+        auto label = std::format("{} [min_levels={}, tick={}]", base_label, MIN_LEVELS, TICK);
+        test_book_suite<PriceT, TICK, LevelData, MIN_LEVELS, Compare>(label.c_str());
     }
 }
 
 void test_book()
 {
-    run_book_ticks<uint64_t, QuoteData64, 24, std::less<>>("Book<uint64_t, QuoteData64, 24, 256, std::less<>>");
-    run_book_ticks<uint32_t, QuoteData32, 32, std::less<>>("Book<uint32_t, QuoteData32, 32, 256, std::less<>>");
-    run_book_ticks<uint32_t, QuoteData64, 32, std::less<>>("Book<uint32_t, QuoteData64, 32, 256, std::less<>>");
-    run_book_ticks<uint64_t, QuoteData32, 24, std::less<>>("Book<uint64_t, QuoteData32, 24, 256, std::less<>>");
+    template for (constexpr uint32_t M : std::array{1U, 7U, 15U, 24U, 32U})
+    {
+        auto label = std::format("Book<uint32_t, QuoteData64, min_levels={}, std::less<>>", M);
+        test_book_suite<uint32_t, 1U, QuoteData64, M, std::less<>>(label.c_str());
+    }
 
-    run_book_ticks<uint64_t, QuoteData64, 24, std::greater<>>("Book<uint64_t, QuoteData64, 24, 256, std::greater<>>");
-    run_book_ticks<uint32_t, QuoteData32, 32, std::greater<>>("Book<uint32_t, QuoteData32, 32, 256, std::greater<>>");
-    run_book_ticks<uint32_t, QuoteData64, 32, std::greater<>>("Book<uint32_t, QuoteData64, 32, 256, std::greater<>>");
-    run_book_ticks<uint64_t, QuoteData32, 24, std::greater<>>("Book<uint64_t, QuoteData32, 24, 256, std::greater<>>");
+    template for (constexpr auto comp_r : std::array{^^std::less<>, ^^std::greater<>})
+    {
+        template for (constexpr auto price_r : std::array{^^uint64_t, ^^uint32_t})
+        {
+            template for (constexpr auto data_r : std::array{^^QuoteData64, ^^QuoteData32})
+            {
+                using PriceT    = typename [: price_r :];
+                using LevelData = typename [: data_r :];
+                using Compare   = typename [: comp_r :];
+
+                auto label = std::format(
+                    "Book<{}, {}, 16, {}>",
+                    std::meta::display_string_of(price_r),
+                    std::meta::display_string_of(data_r),
+                    std::meta::display_string_of(comp_r));
+
+                run_book_ticks<PriceT, LevelData, 16, Compare>(label);
+            }
+        }
+    }
+
 }

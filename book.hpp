@@ -11,26 +11,35 @@ template <
     typename Pool,
     typename Pool::value_type::price_type TICK_SIZE,
     typename TopLocator,
-    uint32_t TOP_CAPACITY,
+    uint32_t MIN_LEVELS,
     typename Compare>
+    requires (MIN_LEVELS >= 1)
 class BasicBook
 {
 public:
     using Self = BasicBook;
 
-    using BucketT   = typename Pool::value_type;
-    using PriceT    = typename BucketT::price_type;
-    using LevelData = typename BucketT::level_type;
-    using PTr       = RegTraits<PriceT>;
-    using DTr       = RegTraits<LevelData>;
-    using Top       = BasicMaskedArray<TopLocator, TOP_CAPACITY, PriceT, LevelData>;
-    using Spill     = SpillBook<Pool, TICK_SIZE, Compare>;
-
-    static constexpr uint32_t BATCH_LANES      = Top::MAX_BATCH_LANES;
-    static constexpr uint32_t MAX_SPILL        = BATCH_LANES;
-    static constexpr uint32_t REFILL_THRESHOLD = (TOP_CAPACITY > MAX_SPILL) ? (TOP_CAPACITY - MAX_SPILL) : 0;
+    using BucketT     = typename Pool::value_type;
+    using PriceT      = typename BucketT::price_type;
+    using LevelData   = typename BucketT::level_type;
+    using CompareType = Compare;
+    using PTr         = RegTraits<PriceT>;
+    using DTr         = RegTraits<LevelData>;
 
 
+    static constexpr uint32_t BATCH_LANES       = std::min(PTr::LANES, DTr::LANES);
+    static constexpr uint32_t MAX_LANES         = std::max(PTr::LANES, DTr::LANES);
+    static constexpr uint32_t GUARANTEED_LEVELS = align_up(MIN_LEVELS, BATCH_LANES);
+    static constexpr uint32_t TOP_CAPACITY      = align_up(GUARANTEED_LEVELS + BATCH_LANES, MAX_LANES);
+    static constexpr uint32_t MAX_SPILL         = BATCH_LANES;
+    static constexpr uint32_t REFILL_THRESHOLD  = TOP_CAPACITY - BATCH_LANES;
+
+
+    static_assert(TOP_CAPACITY <= 64, "Rounded MIN_LEVELS + one spill register cannot exceed 64 lanes");
+
+
+    using Top   = BasicMaskedArray<TopLocator, TOP_CAPACITY, PriceT, LevelData>;
+    using Spill = SpillBook<Pool, TICK_SIZE, Compare>;
 
     constexpr bool has_dense_top() const noexcept
     {
@@ -39,7 +48,6 @@ public:
         else
             return (top.active_mask >> TOP_CAPACITY) == 0 && std::has_single_bit(top.active_mask + 1);
     }
-
 
 
 protected:
@@ -126,22 +134,29 @@ public:
         [[assume(has_dense_top())]];
         if constexpr (TICK_SIZE > 1)
             [[assume(price % TICK_SIZE == 0)]];
+
         auto [pos, found] = top.find(price, comp);
-        uint32_t cnt      = top.count();
+        if (found)
+        {
+            top.template update<1>(pos, std::forward<decltype(fn)>(fn));
+            return;
+        }
+
+        uint32_t cnt = top.count();
         [[assume(pos <= cnt)]];
 
         if (pos < cnt)
         {
-            if (found)
+            LevelData data{};
+            std::forward<decltype(fn)>(fn)(data);
+            if (cnt == TOP_CAPACITY) [[unlikely]]
+                spill_tail();
+            if (pos < top.count())
             {
-                top.template update<1>(pos, std::forward<decltype(fn)>(fn));
+                top.insert(pos, price, data);
+                return;
             }
-            else
-            {
-                LevelData data{};
-                std::forward<decltype(fn)>(fn)(data);
-                insert_at(pos, price, data);
-            }
+            spill.add_level(price, data);
             return;
         }
 
@@ -164,7 +179,7 @@ public:
     
     void insert_at(uint32_t level_idx, PriceT price, LevelData data)
     {
-        [[assume(has_dense_top() && level_idx <= top.count())]];
+        [[assume(has_dense_top())]];
         if constexpr (TICK_SIZE > 1)
             [[assume(price % TICK_SIZE == 0)]];
 
@@ -258,22 +273,21 @@ public:
 template <
     typename Pool,
     typename Pool::value_type::price_type TICK_SIZE,
-    uint32_t TOP_CAPACITY,
+    uint32_t MIN_LEVELS,
     typename Compare>
 class Book : public rebind_offset_t<
-    BasicBook<Pool, TICK_SIZE, StorageOffset<0>, TOP_CAPACITY, Compare>,
-    MaskedStorage<std::make_index_sequence<2uz>, TOP_CAPACITY,
+    BasicBook<Pool, TICK_SIZE, StorageOffset<0>, MIN_LEVELS, Compare>,
+    MaskedStorage<std::make_index_sequence<2uz>, BasicBook<Pool, TICK_SIZE, StorageOffset<0>, MIN_LEVELS, Compare>::TOP_CAPACITY,
                   typename Pool::value_type::price_type,
                   typename Pool::value_type::level_type>>
 {
+    static constexpr uint32_t TOP_CAPACITY = BasicBook<Pool, TICK_SIZE, StorageOffset<0>, MIN_LEVELS, Compare>::TOP_CAPACITY;
     MaskedArrayStorage<TOP_CAPACITY, typename Pool::value_type::price_type, typename Pool::value_type::level_type> top_storage;
 
 public:
-
     explicit Book(Pool &pool) noexcept
         : Book::Self(pool)
     {
         static_assert(has_valid_storage_offset(^^Book::top, ^^Book::top_storage));
     }
 };
-

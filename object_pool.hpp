@@ -3,7 +3,6 @@
 #include <bit>
 #include <memory>
 #include <cstddef>
-#include <memory>
 #include <functional>
 #include <type_traits>
 #include <utility>
@@ -308,7 +307,7 @@ struct CacheLineMask
         uint64_t updated = w & ~(1ULL << bit);
         reg = Tr::set_lane(reg, lane, updated);
 
-        return {lane * 64u + bit, std::has_single_bit(avail) && (updated == 0ULL)};
+        return {lane * 64u + bit, (updated == 0ULL) && std::has_single_bit(avail)};
     }
 
     void clear_bit(uint32_t bit) noexcept
@@ -324,11 +323,11 @@ struct CacheLineMask
     bool free_bit(uint32_t bit) noexcept
     {
         [[assume(bit < 512u)]];
-        bool was_full = is_full();
         uint32_t lane = bit / 64u;
         uint32_t sub  = bit % 64u;
         uint64_t w    = Tr::get_lane(reg, lane);
         [[assume(((w >> sub) & 1ULL) == 0ULL)]];
+        bool was_full = (w == 0ULL) && is_full();
         reg = Tr::set_lane(reg, lane, w | (1ULL << sub));
         return was_full;
     }
@@ -353,10 +352,8 @@ template <typename HeaderT, typename T, size_t SLAB_SIZE>
               SLAB_SIZE >= 4096uz &&
               SLAB_SIZE <= (1uz << 28) &&
               SLAB_SIZE >= alignof(T))
-struct alignas(SLAB_SIZE) Slab
+struct Slab
 {
-    static constexpr size_t SLAB_MASK = ~(SLAB_SIZE - 1uz);
-
     template <size_t N>
     struct AlignedStorage
     {
@@ -367,14 +364,14 @@ struct alignas(SLAB_SIZE) Slab
     using LayoutTuple = StructTuple<
         HeaderT,
         CacheLineMask,
-        CacheLineMask[(N + 511uz) / 512uz],
+        CacheLineMask[align_up(N, 512uz) / 512uz],
         AlignedStorage<N>
     >;
 
     static constexpr size_t SLOT_COUNT = []() consteval -> size_t
     {
         constexpr size_t MAX_N = std::min(SLAB_SIZE / sizeof(T), 512uz * 512uz);
-        constexpr size_t MAX_L = (MAX_N + 511uz) / 512uz;
+        constexpr size_t MAX_L = align_up(MAX_N, 512uz) / 512uz;
 
         template for (constexpr size_t i : std::views::iota(0uz, MAX_L))
         {
@@ -399,7 +396,7 @@ struct alignas(SLAB_SIZE) Slab
     static constexpr size_t   TIER1_LINES = (SLOT_COUNT + 511uz) / 512uz;
     static constexpr auto     OFFSETS     = LayoutTuple<SLOT_COUNT>::OFFSETS;
 
-    [[no_unique_address]] HeaderT header{};
+    HeaderT header{};
     CacheLineMask tier2;
     CacheLineMask tier1[TIER1_LINES];
     AlignedStorage<SLOT_COUNT> storage;
@@ -457,19 +454,13 @@ struct alignas(SLAB_SIZE) Slab
     }
 
     bool empty() const noexcept
-    {
+    { 
         return size() == 0uz;
     }
 
     bool full() const noexcept
     {
         return tier2.is_full();
-    }
-
-    static Slab *from_element(void *p) noexcept
-    {
-        uintptr_t base = reinterpret_cast<uintptr_t>(p) & SLAB_MASK;
-        return std::start_lifetime_as<Slab>(reinterpret_cast<void *>(base));
     }
 
     auto &operator[](this auto &&self, uint32_t idx) noexcept
@@ -549,3 +540,72 @@ struct alignas(SLAB_SIZE) Slab
         }
     }
 };
+
+template <typename HeaderT, typename T, size_t SZ = std::max(4096uz, std::bit_ceil(alignof(T)))>
+consteval size_t min_slab_size(size_t min_slots)
+{
+    if constexpr (SZ <= (1uz << 28))
+    {
+        if (Slab<HeaderT, T, SZ>::SLOT_COUNT >= min_slots)
+            return SZ;
+        return min_slab_size<HeaderT, T, (SZ << 1)>(min_slots);
+    }
+    throw "Requested min_slots exceeds maximum Slab size (256 MiB)";
+}
+
+template <typename T, size_t SLAB_SIZE = 256 * 1024, typename HeaderT = std::monostate>
+    requires (std::has_single_bit(SLAB_SIZE) &&
+              SLAB_SIZE >= 4096uz &&
+              SLAB_SIZE <= (1uz << 28) &&
+              SLAB_SIZE >= alignof(T))
+struct alignas(SLAB_SIZE) SlabAllocator
+{
+    using value_type  = T;
+    using header_type = HeaderT;
+    using SlabT       = Slab<HeaderT, T, SLAB_SIZE>;
+
+    static constexpr size_t SLAB_MASK = ~(SLAB_SIZE - 1uz);
+
+    SlabT slabs[0];
+
+    static auto *slab_from_element(auto *p) noexcept
+    {
+        auto base = std::bit_cast<uintptr_t>(p) & SLAB_MASK;
+        auto *raw = std::start_lifetime_as<SlabT>(std::bit_cast<void *>(base));
+        return &std::forward_like<decltype(*p)>(*raw);
+    }
+
+    auto &&slab(this auto &&self, size_t slab_idx = 0) noexcept
+    {
+        return std::forward_like<decltype(self)>(self.slabs[slab_idx]);
+    }
+
+    auto &&header(this auto &&self, size_t slab_idx = 0) noexcept
+    {
+        return std::forward_like<decltype(self)>(self.slabs[slab_idx].header);
+    }
+
+    static auto &&header_from(auto *p) noexcept
+    {
+        return std::forward_like<decltype(*p)>(slab_from_element(p)->header);
+    }
+
+    template <typename... Args>
+        requires std::constructible_from<T, Args...>
+    [[nodiscard]] T *allocate(size_t slab_idx, Args &&...args)
+    {
+        uint32_t idx = slabs[slab_idx].allocate(std::forward<Args>(args)...);
+        return &slabs[slab_idx][idx];
+    }
+
+    static bool deallocate(T *p) noexcept
+    {
+        auto *s      = slab_from_element(p);
+        auto offset  = static_cast<size_t>(std::bit_cast<const std::byte *>(p) - s->storage.data);
+        uint32_t idx = static_cast<uint32_t>(offset / sizeof(T));
+        [[assume(idx < SlabT::SLOT_COUNT)]];
+        return s->deallocate(idx);
+    }
+};
+
+

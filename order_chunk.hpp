@@ -13,16 +13,23 @@ decltype(auto) select(auto &&...args)
     return std::get<I>(std::forward_as_tuple(std::forward<decltype(args)>(args)...));
 }
 
+
 template <uint32_t CHUNK_CAP, ColumnElem... ColTs>
     requires (CHUNK_CAP >= 1 && CHUNK_CAP <= 64)
 struct OrderChunk
 {
     static constexpr uint32_t INVALID_IDX = UINT32_MAX;
 
-    [[no_unique_address]] MaskedArray<CHUNK_CAP, ColTs...> orders{};
+    rebind_offset_t<OffsetMaskedArray<CHUNK_CAP, 0, ColTs...>, uint32_t, uint32_t, MaskedArrayStorage<CHUNK_CAP, ColTs...>> orders{};
     uint32_t prev = INVALID_IDX;
     uint32_t next = INVALID_IDX;
-    
+    MaskedArrayStorage<CHUNK_CAP, ColTs...> orders_storage;
+
+    OrderChunk() noexcept
+    {
+        static_assert(has_valid_storage_offset(^^OrderChunk::orders, ^^OrderChunk::orders_storage));
+    }
+
     static constexpr uint32_t max_size() noexcept { return CHUNK_CAP; }
 
     bool is_empty() const
@@ -91,12 +98,13 @@ struct OrderChunk
         requires(QtyCol < sizeof...(ColTs))
     auto consume(std::unsigned_integral auto rem, auto &&on_order)
     {
+        if (rem == 0)
+            return rem;
+
         using QtyT = decltype(rem);
         orders.for_each([&](uint32_t slot, auto &&...cols) -> bool
         {
-            if (rem == 0)
-                return false;
-
+            [[assume(rem > 0)]];
             return [&]<size_t... Is>(std::index_sequence<Is...>) -> bool
             {
                 if (QtyT resting_qty = select<QtyCol>(cols...); resting_qty <= rem)
@@ -124,8 +132,8 @@ struct OrderChunk
     }
 };
 
-template <size_t SLAB_SIZE, uint32_t CHUNK_CAP, ColumnElem... ColTs>
-using ChunkPool = Slab<int, OrderChunk<CHUNK_CAP, ColTs...>, SLAB_SIZE>;
+template <size_t MAX_CHUNKS, uint32_t CHUNK_CAP, ColumnElem... ColTs>
+using ChunkPool = Slab<int, OrderChunk<CHUNK_CAP, ColTs...>, min_slab_size<int, OrderChunk<CHUNK_CAP, ColTs...>>(MAX_CHUNKS)>;
 
 struct Level3Queue
 {
@@ -203,6 +211,7 @@ struct Level3Queue
 
         for_each_chunk(pool, [&](uint32_t c, auto &chunk) -> bool
         {
+            [[assume(qty > 0 && !chunk.is_empty())]];
             qty = chunk.template consume<QtyCol>(qty, std::forward<decltype(on_order)>(on_order));
             if (chunk.is_empty())
             {
@@ -213,6 +222,7 @@ struct Level3Queue
         });
         return qty;
     }
+
 };
 
 static_assert(FastSimdElem<Level3Queue>);

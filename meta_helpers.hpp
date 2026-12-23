@@ -10,11 +10,11 @@
 #include <utility>
 #include <vector>
 
-// template <std::unsigned_integral T>
-// constexpr T align_up(T value, T alignment) noexcept
-// {
-//     return (value + alignment - 1) & ~(alignment - 1);
-// }
+template <std::unsigned_integral T>
+constexpr T align_up(T value, T alignment) noexcept
+{
+    return (value + alignment - 1) & ~(alignment - 1);
+}
 
 consteval std::string member_name(unsigned idx)
 {
@@ -31,7 +31,7 @@ struct StructTuple
     {
         unsigned i = 0;
         std::meta::define_aggregate(^^Type, {
-            std::meta::data_member_spec(^^Ts, {.name = member_name(i++), .alignment = {}, .bit_width = {}, .no_unique_address = true})...
+            std::meta::data_member_spec(^^Ts, {.name = member_name(i++), .alignment = {}, .bit_width = {}, .no_unique_address = false})...
         });
     }
 

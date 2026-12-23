@@ -203,7 +203,7 @@ public:
     void push_front(KeyT entry, std::invocable<KeyT, uint32_t> auto &&on_move) 
     {
         [[assume(is_valid_end() && end_pos < MAX_END_POS && is_valid_key(entry))]];
-        if (empty())
+        if (empty()) [[unlikely]]
         {
             end_pos = ROOT_POS;
             heap[ROOT_POS] = entry;

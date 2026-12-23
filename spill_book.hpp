@@ -31,8 +31,9 @@ struct Bucket
     }
 };
 
-template <size_t SLAB_SIZE, FastSimdElem PriceT, ColumnElem LevelData>
-using BucketPool = Slab<int, Bucket<PriceT, LevelData>, SLAB_SIZE>;
+template <size_t MAX_BUCKETS, FastSimdElem PriceT, ColumnElem LevelData>
+using BucketPool = Slab<int, Bucket<PriceT, LevelData>, min_slab_size<int, Bucket<PriceT, LevelData>>(MAX_BUCKETS)>;
+
 
 template <
     typename Pool,
@@ -216,18 +217,22 @@ public:
         pool[idx].levels.set(slot, std::forward<decltype(data)>(data));
     }
 
+    
     template <std::invocable<LevelData &> Fn>
     void update_level(PriceT price, Fn &&fn) 
     {
         auto [bucket_id, slot] = get_bucket(price);
 
-        auto idx = map.find(bucket_id);
-        if (!idx || !pool[*idx].levels.contains(slot))
-            return;
+        map.find(bucket_id, [&](uint32_t idx)
+        {
+            auto &levels = pool[idx].levels;
+            if (!levels.contains(slot))
+                return;
 
-        pool[*idx].levels.template update<0>(slot, std::forward<Fn>(fn));
+            levels.template update<0>(slot, std::forward<Fn>(fn));
+        });
     }
-    
+
     template <std::invocable<LevelData &> Fn>
     void insert_or_update_level(PriceT price, Fn &&fn)
     {
@@ -252,18 +257,22 @@ public:
     {
         auto [bucket_id, slot] = get_bucket(price);
 
-        auto idx = map.find(bucket_id);
-        if (!idx || !pool[*idx].levels.contains(slot))
-            return;
-
-        pool[*idx].levels.erase(slot);
-        if (pool[*idx].levels.is_empty())
+        map.find(bucket_id, [&](uint32_t idx)
         {
-            [[assume(pool[*idx].heap_pos < Pool::max_size())]];
-            heap.remove(pool[*idx].heap_pos, on_move());
-            map.erase(bucket_id);
-            pool.deallocate(*idx);
-        }
+            auto &bucket = pool[idx];
+            auto &levels = bucket.levels;
+            if (!levels.contains(slot))
+                return;
+
+            levels.erase(slot);
+            if (levels.is_empty())
+            {
+                [[assume(bucket.heap_pos < Pool::max_size())]];
+                heap.remove(bucket.heap_pos, on_move());
+                map.erase(bucket_id);
+                pool.deallocate(idx);
+            }
+        });
     }
 
     template <typename SrcArray>
@@ -306,7 +315,6 @@ public:
     }
 
 
-
     // Gathers up to needed levels into dst[dst_offset ..] (col 0 = PriceT, col 1 = LevelData)
     template <typename DstLoc, uint32_t DstCap>
     uint32_t pop_up_to(BasicMaskedArray<DstLoc, DstCap, PriceT, LevelData> &dst, uint32_t dst_offset, uint32_t needed)
@@ -318,30 +326,49 @@ public:
         needed = std::min<uint32_t>(needed, BATCH_LANES);
 
         uint32_t idx = unpack_idx(heap.peek());
-        [[assume(pool[idx].levels.active_mask != 0)]];
+        auto &bucket = pool[idx];
+        auto &levels = bucket.levels;
+        [[assume(levels.active_mask != 0)]];
 
-        uint64_t take = pool[idx].levels.lowest_n_mask(needed);
+        uint64_t take = levels.lowest_n_mask(needed);
         [[assume(take != 0)]];
 
         uint32_t cnt = std::popcount(take);
         auto pmask = _bzhi_u32(UINT32_MAX, cnt);
 
-        pool[idx].levels.template gather_to<0, 1>(dst, dst_offset, take);
-        SLOT_OFFSETS.template gather_to<0, 0>(dst, dst_offset, take);
+        levels.template gather_to<0, 1>(dst, dst_offset, take);
 
-        PriceT base_price = bucket_base(pool[idx].bucket_id);
+       __m512i vslots = PTr::cvtepu8(Avx512Ops<1>::compress(take, Avx512Ops<1>::iota()));
+
+        __m512i voff = [&]() -> __m512i
+        {
+            if constexpr (TICK_SIZE == 1)
+                return vslots;
+            else
+                return PTr::mullo(vslots, PTr::set(TICK_SIZE));
+        }();
+
+        __m512i vbase = PTr::set(bucket_base(bucket.bucket_id));
+        __m512i vprices = [&]() -> __m512i
+        {
+            if constexpr (comp(0, 1))
+                return PTr::add(vbase, voff);
+            if constexpr (comp(1, 0))
+                return PTr::sub(vbase, voff);
+        }();
+
         auto *dst_price_bytes = reinterpret_cast<std::byte *>(dst.template column<0>().regs) + dst_offset * sizeof(PriceT);
-        __m512i voff = RegTraits<PriceT>::loadu(pmask, dst_price_bytes);
-        RegTraits<PriceT>::storeu(dst_price_bytes, pmask, PTr::add(voff, PTr::set(base_price)));
+        PTr::storeu(dst_price_bytes, pmask, vprices);
 
-        pool[idx].levels.erase_mask(take);
-        if (pool[idx].levels.is_empty())
+        levels.erase_mask(take);
+        if (levels.is_empty())
         {
             heap.pop(on_move());
-            map.erase(pool[idx].bucket_id);
+            map.erase(bucket.bucket_id);
             pool.deallocate(idx);
         }
 
         return cnt;
     }
+
 };

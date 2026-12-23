@@ -17,7 +17,7 @@
 template <uint32_t TOP_SIZE, typename Compare, typename... Specs>
 void test_composite_random_suite(const char *label)
 {
-    using CB = CompositeBook<TOP_SIZE, Compare, Specs...>;
+    using CB = CompositeBook<TOP_SIZE, 256, Compare, Specs...>;
     using PriceT = typename CB::PriceT;
     using QtyT = typename CB::QtyT;
     constexpr uint32_t N = CB::NUM_VENUES;
@@ -123,11 +123,13 @@ void test_composite_random_suite(const char *label)
 inline void test_composite_edge_cases()
 {
     using MixedCB = CompositeBook<
-        8,
-        std::less<>,
-        VenueSpec<uint32_t, 100>,
-        VenueSpec<uint32_t, 10'000>,
+        16,
+        126,
+        std::less<void>,
+        VenueSpec<uint32_t, 100U>,
+        VenueSpec<uint32_t, 10'000U>,
         VenueSpec<uint64_t, 10'000'000ULL>>;
+
 
     static_assert(std::same_as<typename MixedCB::PriceT, uint64_t>);
     static_assert(MixedCB::TICK_SIZE == 10'000'000ULL);
@@ -150,10 +152,12 @@ inline void test_composite_edge_cases()
     assert(top.template get<2>(1) == 0b100ULL);
 
     using NarrowCB = CompositeBook<
-        4,
-        std::greater<>,
+        16,
+        128,
+        std::greater<void>,
         VenueSpec<uint32_t, 100>,
         VenueSpec<uint32_t, 100>>;
+
 
     static_assert(std::same_as<typename NarrowCB::PriceT, uint32_t>);
     static_assert(NarrowCB::MULTIPLIERS[0] == 1U);

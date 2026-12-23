@@ -29,8 +29,8 @@ inline constexpr auto make_array(Fn &&fn) noexcept
     return res;
 }
 
-template <uint32_t TOP_SIZE, typename Compare, typename... Specs>
-    requires(TOP_SIZE >= 1 && sizeof...(Specs) >= 1 && sizeof...(Specs) <= 64)
+template <uint32_t MIN_LEVELS, size_t MAX_LEVELS, typename Compare, typename... Specs>
+    requires(MIN_LEVELS >= 1 && sizeof...(Specs) >= 1 && sizeof...(Specs) <= 64)
 class CompositeBook
 {
 
@@ -61,8 +61,8 @@ public:
 
     static constexpr uint32_t P_LANES  = RegTraits<PriceT>::LANES;
     static constexpr uint32_t Q_LANES  = RegTraits<QtyT>::LANES;
-    static constexpr uint32_t P_CHUNKS   = (NUM_VENUES + P_LANES - 1) / P_LANES;
-    static constexpr uint32_t Q_CHUNKS   = (NUM_VENUES + Q_LANES - 1) / Q_LANES;
+    static constexpr uint32_t P_CHUNKS = align_up(NUM_VENUES, P_LANES) / P_LANES;
+    static constexpr uint32_t Q_CHUNKS = align_up(NUM_VENUES, Q_LANES) / Q_LANES;
 
 
     static constexpr PriceT TICK_SIZE = static_cast<PriceT>(COMPOSITE_TICK);
@@ -85,7 +85,7 @@ private:
     static constexpr Compare comp{};
 
     template <typename VenuePriceT>
-    using SharedPool = BucketPool<1024 * 1024, VenuePriceT, QtyT>;
+    using SharedPool = BucketPool<(0 + ... + (std::same_as<typename Specs::Price, VenuePriceT> ? MAX_LEVELS : 0uz)), VenuePriceT, QtyT>;
 
     static consteval std::meta::info make_pools_tuple()
     {
@@ -101,33 +101,17 @@ private:
 
     using VenuePoolsTuple = typename [: make_pools_tuple() :];
 
-    template <typename Spec>
-    static constexpr uint32_t VENUE_MAX_SPILL = SpillBook<
-        SharedPool<typename Spec::Price>,
-        Spec::tick_size,
-        Compare>::BATCH_LANES;
-
-    template <typename Spec>
-    static constexpr uint32_t VENUE_TOP_CAP = []() consteval
-    {
-        constexpr uint32_t lanes    = RegTraits<typename Spec::Price>::LANES;
-        constexpr uint32_t min_regs = (sizeof(typename Spec::Price) == 8) ? 3u : 2u;
-        constexpr uint32_t min_cap  = std::max(min_regs * lanes, TOP_SIZE + VENUE_MAX_SPILL<Spec> - 1);
-        return ((min_cap + lanes - 1) / lanes) * lanes;
-    }();
-
-
-    template <typename Spec>
-    using VenueTopStorage = MaskedArrayStorage<VENUE_TOP_CAP<Spec>, typename Spec::Price, QtyT>;
 
     template <typename Spec>
     using VenueBook = BasicBook<
         SharedPool<typename Spec::Price>,
         Spec::tick_size,
         StoragePtr,
-        VENUE_TOP_CAP<Spec>,
+        MIN_LEVELS,
         Compare>;
 
+    template <typename Spec>
+    using VenueTopStorage = typename VenueBook<Spec>::Top::Storage;
 
     using TopStoragesLayout = StructTuple<VenueTopStorage<Specs>...>;
     using TopStoragesStruct = typename TopStoragesLayout::Type;
@@ -138,7 +122,7 @@ private:
     struct ChunkVecs
     {
         static constexpr uint32_t W = sizeof(__m512i) / sizeof(ElemT);
-        static constexpr uint32_t CHUNKS = (NUM_VENUES + W - 1) / W;
+        static constexpr uint32_t CHUNKS = align_up(NUM_VENUES, W) / W;
         using MaskT = typename RegTraits<ElemT>::MaskT;
 
         __m512i v[CHUNKS];
@@ -250,12 +234,12 @@ private:
 
 
 public:
-    using MergedTop = MaskedArray<TOP_SIZE, PriceT, QtyT, uint64_t>;
-
     CompositeBook(): CompositeBook(std::make_index_sequence<NUM_VENUES>{})
     {
     }
-    
+
+    using MergedTop = MaskedArray<MIN_LEVELS, PriceT, QtyT, uint64_t>;
+
     // ICE on parameter pack
     template <uint32_t VenueIdx>
         requires (VenueIdx < NUM_VENUES)
@@ -343,7 +327,7 @@ public:
                 {
                     constexpr uint32_t idx = c * P_LANES + L;
                     if constexpr (L < P_LANES && idx < NUM_VENUES)
-                        return std::min<uint32_t>(get<idx>(venue_books).get_top().count(), TOP_SIZE);
+                        return std::min<uint32_t>(get<idx>(venue_books).get_top().count(), MIN_LEVELS);
                     else
                         return 0U;
                 };
@@ -382,7 +366,7 @@ public:
 
         [[indeterminate]] MergedTop out;
 
-        for ([[maybe_unused]] uint32_t level : std::views::iota(0U, TOP_SIZE)) 
+        for ([[maybe_unused]] uint32_t level : std::views::iota(0U, MIN_LEVELS))
         {
             PMaskT any_active = 0;
             template for (constexpr uint32_t c : std::views::iota(0U, P_CHUNKS))

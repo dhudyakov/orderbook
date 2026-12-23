@@ -13,9 +13,9 @@
 
 using TopArray = MaskedArray<24, uint64_t, QuoteData64>;
 
-using TestPool    = BucketPool<1024*1024,uint64_t, QuoteData64>;
+using TestPool    = BucketPool<4096, uint64_t, QuoteData64>;
 using TestSpill   = SpillBook<TestPool, 1, std::less<>>;
-using InspectBook = Book<TestPool, 1, 24, std::less<void>>;
+using InspectBook = Book<TestPool, 1, 16, std::less<void>>; // MIN_LEVELS = 16 -> TOP_CAPACITY = 24
 
 using InspectL3Book = Level3BookBuilder<
     uint64_t,
@@ -25,7 +25,9 @@ using InspectL3Book = Level3BookBuilder<
     void,
     UINT64_MAX,
     UINT64_MAX - 1,
-    32>;
+    16, 
+    4096, 
+    65536>;
 
 struct InspectOrderMeta
 {
@@ -35,7 +37,6 @@ struct InspectOrderMeta
 
 static_assert(ColumnElem<InspectOrderMeta>);
 
-// In tests/mca_inspect.hpp (the InspectOrderMeta Level3BookBuilder alias):
 using InspectL3MetaBook = Level3BookBuilder<
     uint64_t,
     1ULL,
@@ -44,9 +45,9 @@ using InspectL3MetaBook = Level3BookBuilder<
     InspectOrderMeta,
     UINT64_MAX,
     UINT64_MAX - 1,
-    32>;
-
-
+    16, 
+    4096, 
+    65536>;
 
 [[gnu::noinline,gnu::flatten]]
 std::pair<uint32_t, bool> inspect_top_lower_bound(const TopArray &top, uint64_t price) noexcept
@@ -220,6 +221,7 @@ uint32_t inspect_l3_submit_bid_prorata(InspectL3Book &book, uint64_t order_id, u
 
 using InspectCompositeMixed3 = CompositeBook<
     8,
+    4096, 
     std::less<>,
     VenueSpec<uint32_t, 100>,
     VenueSpec<uint32_t, 10'000>,
@@ -227,6 +229,7 @@ using InspectCompositeMixed3 = CompositeBook<
 
 using InspectComposite8 = CompositeBook<
     8,
+    4096, 
     std::less<>,
     VenueSpec<uint64_t, 100ULL>,
     VenueSpec<uint64_t, 100ULL>,
@@ -239,6 +242,7 @@ using InspectComposite8 = CompositeBook<
 
 using InspectComposite10 = CompositeBook<
     8,
+    4096, 
     std::less<>,
     VenueSpec<uint32_t, 100>,
     VenueSpec<uint64_t, 100ULL>,

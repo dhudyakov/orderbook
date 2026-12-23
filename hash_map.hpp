@@ -7,6 +7,7 @@
 #include <utility>
 #include <stdexcept>
 #include "avx512_ops.hpp"
+#include "meta_helpers.hpp"
 
 template <
     IndexableKey KeyT,
@@ -24,8 +25,8 @@ class SimdBucketHashMap
     static constexpr auto     RAW_EMPTY    = to_bits(EMPTY_KEY);
     static constexpr auto     RAW_TOMB     = to_bits(TOMBSTONE);
     static constexpr uint32_t LANES        = KeyVec::size();
-    static constexpr uint32_t NUM_GROUPS   = (CAPACITY + LANES - 1) / LANES;
-    static constexpr uint32_t ACTUAL_CAP   = NUM_GROUPS * LANES;
+    static constexpr uint32_t ACTUAL_CAP   = align_up(CAPACITY, LANES);
+    static constexpr uint32_t NUM_GROUPS   = ACTUAL_CAP / LANES;
     static constexpr uint32_t INVALID_SLOT = UINT32_MAX;
 
     alignas(64) KeyT   keys[ACTUAL_CAP];
@@ -55,7 +56,8 @@ class SimdBucketHashMap
             std::simd::flag_aligned);
     }
 
-    std::pair<uint32_t, bool> find_slot(const KeyT &key) const noexcept
+    template <typename Fn>
+    bool find_slot(this auto &&self, const KeyT &key, Fn &&fn)
     {
         [[assume(is_valid_key(key))]];
         uint32_t group = hash_group(key);
@@ -65,17 +67,18 @@ class SimdBucketHashMap
         while (true)
         {
             [[assume(group < ACTUAL_CAP && (group % LANES) == 0)]];
-            KeyVec vkeys = load_group(&keys[group]);
+            KeyVec vkeys = load_group(&self.keys[group]);
 
             if (auto match = to_bits(vkeys == target); match != 0)
             {
                 uint32_t slot = group + std::countr_zero(match);
                 [[assume(slot < ACTUAL_CAP)]];
-                return {slot, std::simd::any_of(vkeys == vempty)};
+                std::forward<Fn>(fn)(slot, vkeys);
+                return true;
             }
             if (std::simd::any_of(vkeys == vempty))
             {
-                return {INVALID_SLOT, false};
+                return false;
             }
             group += LANES;
             if (group == ACTUAL_CAP)
@@ -98,26 +101,13 @@ public:
         }
     }
 
-    std::optional<ValueT> find(const KeyT &key) const noexcept
+    template <std::invocable<const ValueT &> Fn>
+    bool find(const KeyT &key, Fn &&fn) const
     {
-        auto [slot, _] = find_slot(key);
-        if (slot == INVALID_SLOT)
+        return find_slot(key, [&](uint32_t slot, KeyVec)
         {
-            return std::nullopt;
-        }
-        return values[slot];
-    }
-
-    std::optional<ValueT> erase(const KeyT &key) noexcept
-    {
-        auto [slot, has_empty] = find_slot(key);
-        if (slot == INVALID_SLOT)
-        {
-            return std::nullopt;
-        }
-        std::optional<ValueT> out{std::move(values[slot])};
-        keys[slot] = has_empty ? EMPTY_KEY : TOMBSTONE;
-        return out;
+            std::forward<Fn>(fn)(values[slot]);
+        });
     }
 
     template <std::invocable<> Fn>
@@ -157,9 +147,10 @@ public:
                                     ? first_tomb_slot
                                     : group + std::countr_zero(empty_mask);
                 [[assume(slot < ACTUAL_CAP)]];
+                ValueT val   = std::forward<Fn>(make_value)();
                 keys[slot]   = key;
-                values[slot] = std::forward<Fn>(make_value)();
-                return values[slot];
+                values[slot] = val;
+                return val;
             }
 
             group += LANES;
@@ -170,9 +161,10 @@ public:
                 if (first_tomb_slot != INVALID_SLOT)
                 {
                     [[assume(first_tomb_slot < ACTUAL_CAP)]];
+                    ValueT val              = std::forward<Fn>(make_value)();
                     keys[first_tomb_slot]   = key;
-                    values[first_tomb_slot] = std::forward<Fn>(make_value)();
-                    return values[first_tomb_slot];
+                    values[first_tomb_slot] = val;
+                    return val;
                 }
                 [] [[noreturn, gnu::cold, gnu::noinline]] ()
                 {
@@ -189,12 +181,29 @@ public:
         return insert(key, [&] { return ValueT(std::forward<Args>(args)...); });
     }
 
-    bool modify(const KeyT &key, auto &&fn)
+    template <std::invocable<ValueT &> Fn>
+    bool modify(const KeyT &key, Fn &&fn)
     {
-        auto [slot, _] = find_slot(key);
-        if (slot == INVALID_SLOT)
-            return false;
-        std::forward<decltype(fn)>(fn)(values[slot]);
-        return true;
+        return find_slot(key, [&](uint32_t slot, KeyVec)
+        {
+            std::forward<Fn>(fn)(values[slot]);
+        });
     }
+
+    template <std::invocable<ValueT &&> Fn>
+    bool erase(const KeyT &key, Fn &&fn)
+    {
+        return find_slot(key, [&](uint32_t slot, KeyVec vkeys)
+        {
+            bool has_empty = std::simd::any_of(vkeys == KeyVec(RAW_EMPTY));
+            std::forward<Fn>(fn)(std::move(values[slot]));
+            keys[slot] = has_empty ? EMPTY_KEY : TOMBSTONE;
+        });
+    }
+
+    bool erase(const KeyT &key) noexcept
+    {
+        return erase(key, [](ValueT &&) noexcept {});
+    }
+
 };

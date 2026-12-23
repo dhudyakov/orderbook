@@ -58,7 +58,7 @@ Static cycle and throughput measurements are collected using **`llvm-mca`** targ
 | :--- | :---: | :---: | :---: | :--- |
 | **`TopBook::gather_to` (evict 8 levels)** | **60** | 17 | 7.0 | Compresses active tail lanes (`vpcompressb`) and gathers up to 8 evicted levels (`vpgatherdq`). |
 | **`SpillBook::push_front` (bucket hit -> scatter)** | **48** | 49 | 8.5 | Probes `SimdBucketHashMap` for existing bucket (`vpcmpeqq` + `tzcnt`), computes bucket offset, jumps to `vpscatterdq` scatter block. |
-| **`SpillBook::pop_up_to` (pop up to 8 best levels)** | **76** | 74 | 17.8 | Reads top heap bucket, extracts up to 8 set bits (`pdep` + `vpcompressb`), gathers payloads (`vpgatherdq`), adds base price (`vpaddq`), clears bucket bits. |
+| **`SpillBook::pop_up_to` (pop up to 8 best levels)** | **76** | 64 | 14.5 | Reads top heap bucket, extracts up to 8 set bits (`pdep` + `vpcompressb`), gathers payloads (`vpgatherdq`), reconstructs prices in-register (`vpmovzxbq` + `vpaddq`), clears bucket bits. |
 | **`TopBook::scatter_from` (write up to 8 levels)** | **31** | 9 | 5.2 | Scatters up to 8 refilled levels (`vpscatterdq`) into `TopBook` slots and updates occupancy mask. |
 
 #### 4. End-to-End Level-2 Order Book (`Book` / `Level2BookBuilder`)
@@ -69,7 +69,7 @@ Static cycle and throughput measurements are collected using **`llvm-mca`** targ
 | :--- | :---: | :---: | :---: | :--- |
 | **`insert` (Top-of-Book hit, non-full)** | **60** | 115 | 20.0 | Searches all 3 `TopBook` price registers (`vpcmpleuq`), shifts keys/values in-register (`valignq`), updates occupancy mask (`pdep`). |
 | **`update` / `delta` (Top register-0 hit)** | **61** | 39 | 7.0 | Finds level in reg-0 (`vpcmpleuq`), extracts `LevelData` (`vpcompressq`), mutates in place, masked store (`vmovdqa64 {k1}`). |
-| **`remove` (Top hit + 8-level refill + `Slab` free)** | **100** | 229 | 44.8 | Removes from `TopBook`, gathers 8 levels from `SpillBook` (`pdep` + `vpcompressb` + `vpgatherdq`), pops empty heap bucket, erases from `SimdBucketHashMap`, frees `Slab` slot (`bts`). |
+| **`remove` (Top hit + 8-level refill + `Slab` free)** | **95** | 215 | 40.3 | Removes from `TopBook`, gathers 8 levels from `SpillBook` (`pdep` + `vpcompressb` + `vpgatherdq`), pops empty heap bucket, erases from `SimdBucketHashMap`, frees `Slab` slot (`bts`). |
 
 #### 5. End-to-End Level-3 Order Book & Matching Engine (`Level3BookBuilder`)
 
@@ -78,7 +78,7 @@ Static cycle and throughput measurements are collected using **`llvm-mca`** targ
 | **`on_bid_add` (Top hit, complete)** | **78 cycles** | — | Searches `TopBook` (`vpcmpnltuq` + `tzcnt`), allocates `OrderChunk` slot (`lzcnt` + `bts`), masked AVX-512 stores (`OrderIdT` + `QtyT`), inserts into `SimdBucketHashMap`. |
 | **`on_ask_cancel` (chunk non-empty)** | **61 cycles** | **62 cycles** | Probes `SimdBucketHashMap` (`vpcmpeqq` + `tzcnt`), tombstones slot (`sbb`), clears `OrderChunk` bit (`rol` + `and`), returns. |
 | **`on_modify` (in-place)** | **62 cycles** | **75 cycles** | Probes `SimdBucketHashMap`, updates `QtyT` via masked AVX-512 store (`vmovdqa32 {k1}`) (plus `OrderMeta` store when present). |
-| **`submit_bid` (FIFO match + chunk unlink)** | **85 cycles** | — | Reads best ask (`vmovdqa32` + `vpcompressq`), compresses head chunk IDs/qtys (`vpcompressd` + `vpcompressq`), fills resting order, unlinks chunk, frees `Slab` slot (`bts`). |
+| **`submit_bid` (FIFO partial match, hot path)** | **81 cycles** | — | Reads best ask (`vmovdqa32` + `vpcompressq`), compresses head chunk IDs/qtys (`vpcompressd` + `vpcompressq`), fills resting order, masked AVX-512 store (`vmovdqa32 {k5}`). |
 | **`submit_bid` (FIFO match + resting bid insert)** | — | **142 cycles** | Executes FIFO partial match + `OrderMeta` update, then falls through into resting bid insertion across `TopBook` / `SpillBook`. |
 | **`prorata` (64-order SIMD sum + 1st pro-rata share)** | **113 cycles** | — | Sums all 64 `OrderChunk` quantities in 4 masked AVX-512 passes (`kshiftrq` + `vmovdqa32` + `vpaddd`), computes pro-rata floor fill (`imul` + `div`), records remainder entry. |
 

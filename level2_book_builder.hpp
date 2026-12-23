@@ -4,18 +4,21 @@
 #include <algorithm>
 #include "book.hpp"
 
+
+
 template <
     std::unsigned_integral PriceT,
     PriceT TICK_SIZE,
-    uint32_t TOP_CAPACITY>
+    size_t MIN_LEVELS,
+    size_t MAX_LEVELS>
     requires (FastSimdElem<PriceT> &&
               TICK_SIZE >= 1 &&
               (TICK_SIZE << 6) < (1ULL << 52) &&
-              TOP_CAPACITY >= 1)
+              MIN_LEVELS >= 1 &&
+              MAX_LEVELS >= MIN_LEVELS)
 class Level2BookBuilder
 {
 public:
-
     struct LevelData
     {
         uint32_t qty = 0;
@@ -24,18 +27,30 @@ public:
         constexpr bool operator==(const LevelData &) const = default;
     };
 
-    using Pool = BucketPool<1024*1024, PriceT, LevelData>;
-
-
-    using AskBook = Book<Pool, TICK_SIZE, TOP_CAPACITY, std::less<void>>;
-    using BidBook = Book<Pool, TICK_SIZE, TOP_CAPACITY, std::greater<void>>;
-
+    using Pool    = BucketPool<MAX_LEVELS, PriceT, LevelData>;
+    using AskBook    = Book<Pool, TICK_SIZE, MIN_LEVELS, std::less<>>;
+    using BidBook    = Book<Pool, TICK_SIZE, MIN_LEVELS, std::greater<>>;
 
 
 private:
     Pool pool;
     AskBook asks{pool};
     BidBook bids{pool};
+
+    template <typename BookT>
+    static void apply_delta(BookT &book, PriceT price, int64_t qty_delta, int32_t count_delta)
+    {
+        auto [pos, _] = book.get_top().find(price, typename BookT::CompareType{});
+        bool level_empty = false;
+        book.update_at(pos, price, [&](LevelData &cur)
+        {
+            cur.qty         = cur.qty + qty_delta;
+            cur.order_count = cur.order_count + count_delta;
+            level_empty     = (cur.qty == 0);
+        });
+        if (level_empty) [[unlikely]]
+            book.remove_at(pos, price);
+    }
 
 public:
     Level2BookBuilder() = default;
@@ -57,15 +72,7 @@ public:
 
     void on_ask_delta(PriceT price, int64_t qty_delta, int32_t count_delta = 0)
     {
-        bool level_empty = false;
-        asks.update(price, [&](LevelData &cur)
-        {
-            cur.qty         = cur.qty + qty_delta;
-            cur.order_count = cur.order_count + count_delta;
-            level_empty     = cur.qty == 0; 
-        });
-        if (level_empty)
-            asks.remove(price);
+        apply_delta(asks, price, qty_delta, count_delta);
     }
 
     void on_ask_remove(PriceT price) { asks.remove(price); }
@@ -82,15 +89,7 @@ public:
 
     void on_bid_delta(PriceT price, int64_t qty_delta, int32_t count_delta = 0)
     {
-        bool level_empty = false;
-        bids.update(price, [&](LevelData &cur)
-        {
-            cur.qty         = cur.qty + qty_delta;
-            cur.order_count = cur.order_count + count_delta;
-            level_empty     =  cur.qty == 0; 
-        });
-        if (level_empty)
-            bids.remove(price);
+        apply_delta(bids, price, qty_delta, count_delta);
     }
 
     void on_bid_remove(PriceT price) { bids.remove(price); }

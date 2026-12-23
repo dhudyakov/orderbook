@@ -26,27 +26,31 @@ template <
     typename OrderMeta,
     OrderIdT EMPTY_ORDER_ID,
     OrderIdT TOMBSTONE_ORDER_ID,
-    uint32_t TOP_CAPACITY>
+    size_t MIN_LEVELS,
+    size_t MAX_LEVELS,
+    size_t MAX_ORDERS>
     requires (FastSimdElem<PriceT> &&
               TICK_SIZE >= 1 &&
               (TICK_SIZE << 6) < (1ULL << 52) &&
               (std::is_void_v<OrderMeta> || ColumnElem<OrderMeta>) &&
               EMPTY_ORDER_ID != TOMBSTONE_ORDER_ID &&
-              TOP_CAPACITY >= 1)
+              MIN_LEVELS >= 1 &&
+              MAX_LEVELS >= MIN_LEVELS &&
+              MAX_ORDERS >= 1)
 class Level3BookBuilder
 {
 public:
-    using MapValue = std::conditional_t<
-        std::is_void_v<OrderMeta>,
-        std::tuple<uint32_t>,
-        std::tuple<uint32_t, OrderMeta>>;
+    using MapValue = std::conditional_t<std::is_void_v<OrderMeta>, std::tuple<uint32_t>, std::tuple<uint32_t, OrderMeta>>;
 
-    using LevelPool = BucketPool<256 * 1024, PriceT, Level3Queue>;
-    using AskBook   = Book<LevelPool, TICK_SIZE, TOP_CAPACITY, std::less<void>>;
-    using BidBook   = Book<LevelPool, TICK_SIZE, TOP_CAPACITY, std::greater<void>>;
-    using Orders    = ChunkPool<256 * 1024, 64, OrderIdT, QtyT>;
+    static constexpr size_t MAX_CHUNKS = align_up(MAX_ORDERS, 64uz) / 64uz + MAX_LEVELS;
+
+    using LevelPool = BucketPool<MAX_LEVELS, PriceT, Level3Queue>;
+    using AskBook   = Book<LevelPool, TICK_SIZE, MIN_LEVELS, std::less<>>;
+    using BidBook   = Book<LevelPool, TICK_SIZE, MIN_LEVELS, std::greater<>>;
+    using Orders    = ChunkPool<MAX_CHUNKS, 64, OrderIdT, QtyT>;
     using ChunkType = typename Orders::value_type;
     using OrderMap  = SimdBucketHashMap<OrderIdT, MapValue, Orders::max_size() * ChunkType::max_size() * 2, EMPTY_ORDER_ID, TOMBSTONE_ORDER_ID>;
+
 
 private:
     LevelPool level_pool;
@@ -98,6 +102,30 @@ private:
             book.remove(price);
     }
 
+    template <typename BookT>
+    void replace_order(BookT &book, OrderIdT order_id, PriceT old_price, PriceT new_price, QtyT new_qty, auto &&...new_meta)
+    {
+        orders.modify(order_id, [&](MapValue &val)
+        {
+            uint32_t handle = std::get<0>(val);
+            if (old_price == new_price)
+            {
+                auto [c, slot] = unpack_handle(handle);
+                auto &chunk = chunks[c];
+                if (new_qty <= chunk.template get<1>(slot))
+                {
+                    chunk.template set<1>(slot, new_qty);
+                    val = MapValue{handle, std::forward<decltype(new_meta)>(new_meta)...};
+                    return;
+                }
+            }
+
+            remove_order(book, old_price, handle);
+            uint32_t next_handle = append_order(book, new_price, order_id, new_qty);
+            val = MapValue{next_handle, std::forward<decltype(new_meta)>(new_meta)...};
+        });
+    }
+
 public:
     Level3BookBuilder() = default;
     Level3BookBuilder(const Level3BookBuilder &) = delete;
@@ -132,38 +160,28 @@ public:
 
     void on_bid_replace(OrderIdT order_id, PriceT old_price, PriceT new_price, QtyT new_qty, auto &&...new_meta)
     {
-        if(auto found = orders.erase(order_id)) [[likely]]
-        {
-            remove_order(bids, old_price, std::get<0>(*found));
-            uint32_t next_handle = append_order(bids, new_price, order_id, new_qty);
-            orders.insert(order_id, next_handle, std::forward<decltype(new_meta)>(new_meta)...);
-        }
+        replace_order(bids, order_id, old_price, new_price, new_qty, std::forward<decltype(new_meta)>(new_meta)...);
     }
 
     void on_ask_replace(OrderIdT order_id, PriceT old_price, PriceT new_price, QtyT new_qty, auto &&...new_meta)
     {
-        if(auto found = orders.erase(order_id)) [[likely]]
-        {
-            remove_order(asks, old_price, std::get<0>(*found));
-            uint32_t next_handle = append_order(asks, new_price, order_id, new_qty);
-            orders.insert(order_id, next_handle, std::forward<decltype(new_meta)>(new_meta)...);
-        }
+        replace_order(asks, order_id, old_price, new_price, new_qty, std::forward<decltype(new_meta)>(new_meta)...);
     }
 
     void on_bid_cancel(OrderIdT order_id, PriceT price)
     {
-        if (auto found = orders.erase(order_id)) [[likely]]
+        orders.erase(order_id, [&](MapValue &&val)
         {
-            remove_order(bids, price, std::get<0>(*found));
-        }
+            remove_order(bids, price, std::get<0>(val));
+        });
     }
 
     void on_ask_cancel(OrderIdT order_id, PriceT price)
     {
-        if (auto found = orders.erase(order_id)) [[likely]]
+        orders.erase(order_id, [&](MapValue &&val)
         {
-            remove_order(asks, price, std::get<0>(*found));
-        }
+            remove_order(asks, price, std::get<0>(val));
+        });
     }
 
     void for_each_order(const Level3Queue &q, auto &&fn) const
@@ -180,8 +198,10 @@ public:
         {
             if constexpr (pass_meta)
             {
-                auto found = orders.find(id_val);
-                std::forward<decltype(fn)>(fn)(id_val, q_val, std::get<1>(*found));
+                orders.find(id_val, [&](const MapValue &val)
+                {
+                    std::forward<decltype(fn)>(fn)(id_val, q_val, std::get<1>(val));
+                });
             }
             else
             {
@@ -192,7 +212,7 @@ public:
 
     auto sweep_book(auto &book, PriceT limit_price, QtyT qty, auto &&on_fill)
     {
-        [[assume(qty>0)]];
+        [[assume(qty > 0)]];
         constexpr bool pass_meta = []() consteval 
         {
             if constexpr (std::tuple_size_v<MapValue> > 1)
@@ -207,11 +227,20 @@ public:
             {
                 if constexpr (pass_meta)
                 {
-                    auto found = [&] {
-                        if constexpr (FullyFilled) return orders.erase(resting_id);
-                        else                       return orders.find(resting_id);
-                    }();
-                    std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(*found));
+                    if constexpr (FullyFilled)
+                    {
+                        orders.erase(resting_id, [&](MapValue &&val)
+                        {
+                            std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
+                        });
+                    }
+                    else
+                    {
+                        orders.find(resting_id, [&](const MapValue &val)
+                        {
+                            std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
+                        });
+                    }
                 }
                 else
                 {
@@ -242,14 +271,20 @@ public:
         {
             if constexpr (pass_meta)
             {
-                auto found = [&]
+                if constexpr (FullyFilled)
                 {
-                    if constexpr (FullyFilled)
-                        return orders.erase(resting_id);
-                    else
-                        return orders.find(resting_id);
-                }();
-                std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(*found));
+                    orders.erase(resting_id, [&](MapValue &&val)
+                    {
+                        std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
+                    });
+                }
+                else
+                {
+                    orders.find(resting_id, [&](const MapValue &val)
+                    {
+                        std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
+                    });
+                }
             }
             else
             {
@@ -305,14 +340,17 @@ public:
                 });
             };
 
-            auto apply_dust = [&](auto &chunk, uint32_t slot, OrderIdT resting_id, QtyT cur_qty)
+            auto apply_dust = [&](uint32_t c, auto &chunk, uint32_t slot, OrderIdT resting_id, QtyT cur_qty)
             {
                 if (cur_qty == 1)
                 {
                     chunk.erase(slot);
                     emit_fill.template operator()<true>(best_p, resting_id, QtyT{1});
                     if (chunk.is_empty()) [[unlikely]]
+                    {
                         q.unlink(chunks, chunk);
+                        chunks.deallocate(c);
+                    }
                 }
                 else
                 {
@@ -320,6 +358,7 @@ public:
                     emit_fill.template operator()<false>(best_p, resting_id, QtyT{1});
                 }
             };
+
 
             constexpr uint32_t STACK_CAP = 256;
             if (order_cnt <= STACK_CAP)
@@ -376,7 +415,7 @@ public:
                     {
                         auto [c, slot] = unpack_handle(buf[i].handle());
                         auto &chunk = chunks[c];
-                        apply_dust(chunk, slot, chunk.template get<0>(slot), buf[i].qty);
+                        apply_dust(c, chunk, slot, chunk.template get<0>(slot), buf[i].qty);
                     }
                 }
             }
@@ -397,6 +436,8 @@ public:
                     {
                         QtyT mid = std::midpoint(lo, hi);
                         uint64_t c_gt = 0, c_ge = 0;
+                        using Tr = RegTraits<QtyT>;
+                        __m512i vmid = Tr::set(mid);
 
                         q.for_each_chunk(chunks, [&](uint32_t, const auto &chunk)
                         {
@@ -404,9 +445,8 @@ public:
                             {
                                 [&](auto reg_mask, __m512i v)
                                 {
-                                    using Tr = RegTraits<QtyT>;
-                                    c_gt += std::popcount(Tr::cmpgt(reg_mask, v, Tr::set(mid)));
-                                    c_ge += std::popcount(Tr::cmpge(reg_mask, v, Tr::set(mid)));
+                                    c_gt += std::popcount(Tr::cmpgt(reg_mask, v, vmid));
+                                    c_ge += std::popcount(Tr::cmpge(reg_mask, v, vmid));
                                 },
                                 [&](const QtyT &rem_qty)
                                 {
@@ -415,6 +455,7 @@ public:
                                 }
                             });
                         });
+
 
                         if (c_gt <= dust && dust < c_ge)
                         {
@@ -426,21 +467,22 @@ public:
                     }
 
                     uint64_t tie_quota = dust - gt_cnt;
-                    q.for_each_chunk(chunks, [&](uint32_t, auto &chunk)
+                    q.for_each_chunk(chunks, [&](uint32_t c, auto &chunk)
                     {
                         chunk.for_each([&](uint32_t slot, OrderIdT resting_id, QtyT resting_qty)
                         {
                             if (resting_qty > thresh)
                             {
-                                apply_dust(chunk, slot, resting_id, resting_qty);
+                                apply_dust(c, chunk, slot, resting_id, resting_qty);
                             }
                             else if (resting_qty == thresh && tie_quota > 0)
                             {
                                 --tie_quota;
-                                apply_dust(chunk, slot, resting_id, resting_qty);
+                                apply_dust(c, chunk, slot, resting_id, resting_qty);
                             }
                         });
                     });
+
                 }
             }
 

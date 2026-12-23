@@ -47,6 +47,10 @@ struct Avx512Ops<8>
 
     static __m512i mullo(__m512i a, __m512i b) noexcept { return _mm512_mullo_epi64(a, b); }
     static __m512i mullo(__m512i src, MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_mullo_epi64(src, k, a, b); }
+    static __m512i mullo(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_maskz_mullo_epi64(k, a, b); }
+
+    static __m512i cvtepu8(__m512i vbytes) noexcept { return _mm512_cvtepu8_epi64(_mm512_castsi512_si128(vbytes)); }
+    static __m512i cvtepu8(MaskT k, __m512i vbytes) noexcept { return _mm512_maskz_cvtepu8_epi64(k, _mm512_castsi512_si128(vbytes)); }
 
     static __m512i min(__m512i a, __m512i b) noexcept { return _mm512_min_epu64(a, b); }
     static __m512i min(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_maskz_min_epu64(k, a, b); }
@@ -195,7 +199,7 @@ struct Avx512Ops<4>
             return _mm512_set_epi32(static_cast<int>(static_cast<uint32_t>(e...[15uz - Is]))...);
         }(std::make_index_sequence<16uz>{});
     }
-    
+
     static __m512i set(uint32_t v) noexcept { return _mm512_set1_epi32(v); }
     static __m512i set(MaskT k, uint32_t v) noexcept { return _mm512_maskz_set1_epi32(k, v); }
     static __m512i set(__m512i src, MaskT k, uint32_t v) noexcept { return _mm512_mask_set1_epi32(src, k, v); }
@@ -210,6 +214,10 @@ struct Avx512Ops<4>
 
     static __m512i mullo(__m512i a, __m512i b) noexcept { return _mm512_mullo_epi32(a, b); }
     static __m512i mullo(__m512i src, MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_mullo_epi32(src, k, a, b); }
+    static __m512i mullo(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_maskz_mullo_epi32(k, a, b); }
+
+    static __m512i cvtepu8(__m512i vbytes) noexcept { return _mm512_cvtepu8_epi32(_mm512_castsi512_si128(vbytes)); }
+    static __m512i cvtepu8(MaskT k, __m512i vbytes) noexcept { return _mm512_maskz_cvtepu8_epi32(k, _mm512_castsi512_si128(vbytes)); }
 
     static __m512i min(__m512i a, __m512i b) noexcept { return _mm512_min_epu32(a, b); }
     static __m512i min(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_maskz_min_epu32(k, a, b); }
@@ -372,6 +380,10 @@ struct Avx512Ops<2>
     static __m512i sub(__m512i a, __m512i b) noexcept { return _mm512_sub_epi16(a, b); }
     static __m512i sub(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_maskz_sub_epi16(k, a, b); }
     static __m512i sub(__m512i src, MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_sub_epi16(src, k, a, b); }
+
+    static __m512i mullo(__m512i a, __m512i b) noexcept { return _mm512_mullo_epi16(a, b); }
+    static __m512i mullo(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_maskz_mullo_epi16(k, a, b); }
+    static __m512i mullo(__m512i src, MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_mullo_epi16(src, k, a, b); }
 
     static __m512i min(__m512i a, __m512i b) noexcept { return _mm512_min_epu16(a, b); }
     static __m512i min(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_maskz_min_epu16(k, a, b); }

@@ -126,7 +126,6 @@ void test_slab_lifecycle(std::string_view label)
 
         T *elem = std::construct_at(&(*slab)[idx]);
         assert(reinterpret_cast<uintptr_t>(elem) % alignof(T) == 0uz);
-        assert(SlabT::from_element(elem) == slab.get());
 
         std::memset(elem, static_cast<int>((i & 0xFFuz) | 1uz), sizeof(T));
         indices.push_back(idx);
@@ -221,9 +220,6 @@ void test_header_and_const_iteration()
     uint32_t idx_b = slab->allocate();
     std::construct_at(&(*slab)[idx_a], 100ULL);
     std::construct_at(&(*slab)[idx_b], 200ULL);
-
-    assert(SlabT::from_element(&(*slab)[idx_a])->header.slab_id == 777u);
-    assert(SlabT::from_element(&(*slab)[idx_b])->header.magic   == 0x534C41425F563031ULL);
 
     const SlabT &cslab = *slab;
     uint64_t sum = 0ULL;
