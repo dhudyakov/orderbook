@@ -67,16 +67,29 @@ void inspect_top_remove(TopArray &top, uint32_t pos) noexcept
     top.remove(pos);
 }
 
+
 [[gnu::noinline,gnu::flatten]]
-void inspect_top_gather_to(const TopArray &src, MaskedArray<64, QuoteData64> &dst, uint64_t mask) noexcept
+void inspect_top_gather_to(const TopArray &src, TopArray &dst, uint64_t mask) noexcept
 {
-    src.gather_to<1, 0>(dst, 0, mask);
+    src.gather_to(dst, 0, mask);
 }
 
 [[gnu::noinline,gnu::flatten]]
-void inspect_top_scatter_from(MaskedArray<64, QuoteData64> &dst, TopArray &src, uint32_t count, __m512i vidx32, uint64_t slot_bits) noexcept
+void inspect_top_self_compact(TopArray &arr, uint64_t mask) noexcept
 {
-    dst.scatter_from<1, 0>(src, 0, count, vidx32, slot_bits);
+    arr.gather_to(arr, 0, mask);
+}
+
+[[gnu::noinline,gnu::flatten]]
+void inspect_top_scatter_to_1col(MaskedArray<64, QuoteData64> &dst, TopArray &src, uint32_t count, __m512i vidx32, uint64_t slot_bits) noexcept
+{
+    src.scatter_to<1>(dst, 0, count, vidx32, slot_bits);
+}
+
+[[gnu::noinline,gnu::flatten]]
+void inspect_top_scatter_to(const TopArray &src, MaskedArray<64, uint64_t, QuoteData64> &dst, uint32_t count, __m512i vidx32, uint64_t slot_bits) noexcept
+{
+    src.scatter_to(dst, 0, count, vidx32, slot_bits);
 }
 
 [[gnu::noinline,gnu::flatten]]
@@ -102,9 +115,9 @@ void inspect_spill_remove_level(TestSpill &spill, uint64_t price)
 }
 
 [[gnu::noinline,gnu::flatten]]
-uint32_t inspect_spill_pop_up_to(TestSpill &spill, TopArray &dst, uint32_t dst_offset, uint32_t max_count) noexcept
+uint32_t inspect_spill_pop_front(TestSpill &spill, TopArray &dst, uint32_t dst_offset, uint32_t max_count) noexcept
 {
-    return spill.pop_up_to(dst, dst_offset, max_count);
+    return spill.pop_front(dst, dst_offset, max_count);
 }
 
 [[gnu::noinline, gnu::flatten, gnu::used]]

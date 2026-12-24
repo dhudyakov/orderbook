@@ -64,8 +64,7 @@ template <typename IndexSeq, uint32_t CAPACITY, typename... ElemTs>
 struct PoolStorage;
 
 template <size_t... Is, uint32_t CAPACITY, typename... ElemTs>
-struct PoolStorage<std::index_sequence<Is...>, CAPACITY, ElemTs...>
-    : PoolColumn<ElemTs, CAPACITY, Is>...
+struct PoolStorage<std::index_sequence<Is...>, CAPACITY, ElemTs...>: PoolColumn<ElemTs, CAPACITY, Is>...
 {};
 
 template <uint32_t NUM_BLOCKS, uint32_t BLOCK_STRIDE>
@@ -203,8 +202,7 @@ public:
     BlockPool &operator=(const BlockPool &) = delete;
 
     ~BlockPool()
-        requires (std::is_trivially_destructible_v<ElemTs> && ...)
-    = default;
+        requires (std::is_trivially_destructible_v<ElemTs> && ...) = default;
 
     ~BlockPool()
         requires (!(std::is_trivially_destructible_v<ElemTs> && ...))

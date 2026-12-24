@@ -130,6 +130,37 @@ struct OrderChunk
         });
         return rem;
     }
+    
+    static constexpr uint32_t COMPACT_LANES = decltype(orders)::MAX_BATCH_LANES;
+
+    uint32_t next_free_slot() const noexcept
+    {
+        return 64u - std::countl_zero(orders.active_mask);
+    }
+
+    bool is_dense() const noexcept
+    {
+        return orders.active_mask < (1ULL << COMPACT_LANES) || orders.count() > COMPACT_LANES;
+    }
+
+    template <size_t IdCol = 0>
+        requires(IdCol < sizeof...(ColTs))
+    void compact(auto &&on_move)
+    {
+        uint64_t moved_dst = orders.gather_to(orders, 0, orders.active_mask);
+        for (uint32_t slot : BitRange{moved_dst})
+            on_move(orders.template get<IdCol>(slot), slot);
+    }
+
+    template <size_t IdCol = 0>
+        requires(IdCol < sizeof...(ColTs))
+    void merge_from(OrderChunk &src, auto &&on_move)
+    {
+        uint64_t moved = src.orders.gather_to(orders, next_free_slot(), src.orders.active_mask);
+        for (uint32_t slot : BitRange{moved})
+            on_move(orders.template get<IdCol>(slot), slot);
+    }
+
 };
 
 template <size_t MAX_CHUNKS, uint32_t CHUNK_CAP, ColumnElem... ColTs>

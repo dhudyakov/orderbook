@@ -98,7 +98,7 @@ public:
         if (cnt <= REFILL_THRESHOLD && !spill.empty())
         {
             [[assume(cnt + BATCH_LANES <= TOP_CAPACITY)]];
-            spill.pop_up_to(top, cnt, BATCH_LANES);
+            spill.pop_front(top, cnt, BATCH_LANES);
             [[assume(has_dense_top())]];
         }
     }
@@ -116,6 +116,11 @@ public:
 
     const Top &get_top() const { return top; }
     const Spill &get_spill() const { return spill; }
+
+    bool is_top(PriceT price) const noexcept
+    {
+        return top.template find<0>(price, comp).second;
+    }
 
     void insert(PriceT price, LevelData data)
     {
@@ -202,7 +207,6 @@ public:
         spill.add_level(price, data);
     }
 
-
     void update_at(uint32_t level_idx, PriceT price, std::invocable<LevelData &> auto &&fn)
     {
         [[assume(has_dense_top() && level_idx <= top.count())]];
@@ -216,7 +220,6 @@ public:
         }
         spill.update_level(price, std::forward<decltype(fn)>(fn));
     }
-
 
     void remove_at(uint32_t level_idx, PriceT price)
     {

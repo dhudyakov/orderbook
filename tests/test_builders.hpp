@@ -320,6 +320,164 @@ void test_level3_book_builder(const char *label)
         assert(orders == expected);
     }
 
+    // 3b. Sparse cancels in SpillBook testing compact, merge into prev, and merge into next
+    {
+        constexpr uint64_t DUMMY_BASE_ID = 10000;
+        constexpr uint32_t SPILL_PUSH  = MIN_LEVELS * 2;
+
+        // Part A: Head chunk sparse cancels -> self-compacts (never merges with tail)
+        for (uint32_t i = 0; i < SPILL_PUSH; ++i)
+            builder.on_bid_add(DUMMY_BASE_ID + i, static_cast<PriceT>(200 + i * TICK_SIZE), 1u);
+
+        constexpr uint64_t keep_ids[] = {1, 3, 12, 20, 29, 38, 50, 64};
+        auto is_kept = [&](uint64_t id)
+        {
+            for (uint64_t k : keep_ids)
+                if (k == id) return true;
+            return false;
+        };
+
+        for (uint64_t id = 1; id <= CAP; ++id)
+        {
+            if (!is_kept(id))
+                builder.on_bid_cancel(id, PriceT{100});
+        }
+
+        for (uint32_t i = 0; i < SPILL_PUSH; ++i)
+            builder.on_bid_cancel(DUMMY_BASE_ID + i, static_cast<PriceT>(200 + i * TICK_SIZE));
+
+        assert(builder.best_bid_price() == PriceT{100});
+        {
+            auto q = builder.best_bid_queue();
+            assert(q.head != q.tail);
+            auto orders = collect_orders(q);
+            std::vector<Level3Order> expected;
+            for (uint64_t id : keep_ids)
+                expected.push_back(Level3Order{id, uint32_t(id * 10)});
+            expected.push_back(Level3Order{CAP * 2 + 1, uint32_t((CAP * 2 + 1) * 10)});
+            expected.push_back(Level3Order{CAP * 2 + 2, uint32_t((CAP * 2 + 2) * 10)});
+            assert(orders == expected);
+        }
+
+        builder.on_modify(64, [](uint32_t &qty) { qty = 6400; });
+        builder.on_bid_cancel(12, PriceT{100});
+        {
+            auto orders = collect_orders(builder.best_bid_queue());
+            std::vector<Level3Order> expected;
+            for (uint64_t id : keep_ids)
+            {
+                if (id == 12) continue;
+                expected.push_back(Level3Order{id, id == 64 ? 6400u : uint32_t(id * 10)});
+            }
+            expected.push_back(Level3Order{CAP * 2 + 1, uint32_t((CAP * 2 + 1) * 10)});
+            expected.push_back(Level3Order{CAP * 2 + 2, uint32_t((CAP * 2 + 2) * 10)});
+            assert(orders == expected);
+        }
+
+        for (uint64_t id : std::array<uint64_t, 9>{1, 3, 20, 29, 38, 50, 64, CAP * 2 + 1, CAP * 2 + 2})
+            builder.on_bid_cancel(id, PriceT{100});
+        assert(builder.bids_empty());
+
+        // Part B: 3-chunk queue in SpillBook -> interior Chunk 1 merges into compacted prev (Chunk 0)
+        for (uint32_t i = 0; i < SPILL_PUSH; ++i)
+            builder.on_bid_add(DUMMY_BASE_ID + i, static_cast<PriceT>(200 + i * TICK_SIZE), 1u);
+
+        for (uint64_t id = 1; id <= CAP * 2 + 1; ++id)
+            builder.on_bid_add(id, PriceT{100}, uint32_t(id * 10));
+
+        // Drain Chunk 0 ([1..CAP]) to 4 orders so it self-compacts
+        for (uint64_t id = 1; id <= CAP; ++id)
+        {
+            if (id != 2 && id != 15 && id != 40 && id != CAP)
+                builder.on_bid_cancel(id, PriceT{100});
+        }
+        // Drain interior Chunk 1 ([CAP+1..2*CAP]) to 4 orders -> merges into prev (Chunk 0)
+        for (uint64_t id = CAP + 1; id <= CAP * 2; ++id)
+        {
+            if (id != CAP + 1 && id != CAP + 10 && id != CAP + 30 && id != CAP * 2)
+                builder.on_bid_cancel(id, PriceT{100});
+        }
+
+        for (uint32_t i = 0; i < SPILL_PUSH; ++i)
+            builder.on_bid_cancel(DUMMY_BASE_ID + i, static_cast<PriceT>(200 + i * TICK_SIZE));
+
+        assert(builder.best_bid_price() == PriceT{100});
+        {
+            auto q = builder.best_bid_queue();
+            assert(q.head != q.tail);
+            auto orders = collect_orders(q);
+            std::vector<Level3Order> expected{
+                {2, 20}, {15, 150}, {40, 400}, {CAP, uint32_t(CAP * 10)},
+                {CAP + 1, uint32_t((CAP + 1) * 10)}, {CAP + 10, uint32_t((CAP + 10) * 10)},
+                {CAP + 30, uint32_t((CAP + 30) * 10)}, {CAP * 2, uint32_t((CAP * 2) * 10)},
+                {CAP * 2 + 1, uint32_t((CAP * 2 + 1) * 10)},
+            };
+            assert(orders == expected);
+        }
+
+        builder.on_modify(CAP + 30, [](uint32_t &qty) { qty = 7777; });
+        for (uint64_t id : std::array<uint64_t, 9>{2, 15, 40, CAP, CAP + 1, CAP + 10, CAP + 30, CAP * 2, CAP * 2 + 1})
+            builder.on_bid_cancel(id, PriceT{100});
+        assert(builder.bids_empty());
+
+        // Part C: 4-chunk queue in SpillBook -> prev full, interior Chunk 1 absorbs interior Chunk 2 (tail Chunk 3 untouched)
+        for (uint32_t i = 0; i < SPILL_PUSH; ++i)
+            builder.on_bid_add(DUMMY_BASE_ID + i, static_cast<PriceT>(200 + i * TICK_SIZE), 1u);
+
+        for (uint64_t id = 1; id <= CAP * 3 + 1; ++id)
+            builder.on_bid_add(id, PriceT{100}, uint32_t(id * 10));
+
+        // Drain interior Chunk 2 ([2*CAP+1..3*CAP]) to 4 orders so it self-compacts
+        for (uint64_t id = CAP * 2 + 1; id <= CAP * 3; ++id)
+        {
+            if (id != CAP * 2 + 2 && id != CAP * 2 + 20 && id != CAP * 2 + 50 && id != CAP * 3)
+                builder.on_bid_cancel(id, PriceT{100});
+        }
+        // Drain interior Chunk 1 ([CAP+1..2*CAP]) to 4 orders -> prev (Chunk 0) is full, so absorbs Chunk 2
+        for (uint64_t id = CAP + 1; id <= CAP * 2; ++id)
+        {
+            if (id != CAP + 3 && id != CAP + 15 && id != CAP + 45 && id != CAP * 2)
+                builder.on_bid_cancel(id, PriceT{100});
+        }
+
+        for (uint32_t i = 0; i < SPILL_PUSH; ++i)
+            builder.on_bid_cancel(DUMMY_BASE_ID + i, static_cast<PriceT>(200 + i * TICK_SIZE));
+
+        assert(builder.best_bid_price() == PriceT{100});
+        {
+            auto q = builder.best_bid_queue();
+            assert(q.head != q.tail);
+            auto orders = collect_orders(q);
+            std::vector<Level3Order> expected;
+            for (uint64_t id = 1; id <= CAP; ++id)
+                expected.push_back(Level3Order{id, uint32_t(id * 10)});
+            expected.push_back(Level3Order{CAP + 3, uint32_t((CAP + 3) * 10)});
+            expected.push_back(Level3Order{CAP + 15, uint32_t((CAP + 15) * 10)});
+            expected.push_back(Level3Order{CAP + 45, uint32_t((CAP + 45) * 10)});
+            expected.push_back(Level3Order{CAP * 2, uint32_t((CAP * 2) * 10)});
+            expected.push_back(Level3Order{CAP * 2 + 2, uint32_t((CAP * 2 + 2) * 10)});
+            expected.push_back(Level3Order{CAP * 2 + 20, uint32_t((CAP * 2 + 20) * 10)});
+            expected.push_back(Level3Order{CAP * 2 + 50, uint32_t((CAP * 2 + 50) * 10)});
+            expected.push_back(Level3Order{CAP * 3, uint32_t((CAP * 3) * 10)});
+            expected.push_back(Level3Order{CAP * 3 + 1, uint32_t((CAP * 3 + 1) * 10)});
+            assert(orders == expected);
+        }
+
+        builder.on_modify(CAP + 45, [](uint32_t &qty) { qty = 8888; });
+        builder.on_bid_cancel(CAP + 45, PriceT{100});
+        for (uint64_t id = 1; id <= CAP; ++id)
+            builder.on_bid_cancel(id, PriceT{100});
+        for (uint64_t id : std::array<uint64_t, 8>{CAP + 3, CAP + 15, CAP * 2, CAP * 2 + 2, CAP * 2 + 20, CAP * 2 + 50, CAP * 3, CAP * 3 + 1})
+            builder.on_bid_cancel(id, PriceT{100});
+        assert(builder.bids_empty());
+
+        // Restore [1..CAP] + [2*CAP+1, 2*CAP+2] so section 4 continues with exact expected state
+        for (uint64_t id = 1; id <= CAP; ++id)
+            builder.on_bid_add(id, PriceT{100}, uint32_t(id * 10));
+        builder.on_bid_add(CAP * 2 + 1, PriceT{100}, uint32_t((CAP * 2 + 1) * 10));
+        builder.on_bid_add(CAP * 2 + 2, PriceT{100}, uint32_t((CAP * 2 + 2) * 10));
+    }
+
     // 4. Replace order 2 to new best bid 102, then replace order 1 to back of 100
     builder.on_bid_replace(2, PriceT{100}, PriceT{102}, 200u);
     assert(builder.best_bid_price() == PriceT{102});
@@ -360,7 +518,7 @@ void test_level3_book_builder(const char *label)
     builder.on_ask_cancel(102, PriceT{105});
     assert(builder.empty());
 
-    // 6. Randomized fuzz test forcing chunk splits, unlinks, and Book spill/refill transitions
+    // 6. Randomized fuzz test forcing chunk splits, unlinks, compactions, and Book spill/refill transitions
     struct OracleOrder
     {
         PriceT price;
@@ -405,14 +563,14 @@ void test_level3_book_builder(const char *label)
         }
     };
 
-    for (uint32_t step = 0; step < 3000; ++step)
+    for (uint32_t step = 0; step < 8000; ++step)
     {
         uint32_t action = rng() % 4;
         if (action == 0 || live_ids.empty())
         {
             bool is_bid = (rng() & 1ULL) != 0;
-            PriceT price = is_bid ? static_cast<PriceT>(1000 + (rng() % 40))
-                                  : static_cast<PriceT>(1100 + (rng() % 40));
+            PriceT price = is_bid ? static_cast<PriceT>(1000 + (rng() % 30) * TICK_SIZE)
+                                  : static_cast<PriceT>(2000 + (rng() % 30) * TICK_SIZE);
             uint32_t qty = 10 + (rng() % 90);
             uint64_t id = next_id++;
 
@@ -446,19 +604,28 @@ void test_level3_book_builder(const char *label)
             uint64_t id = live_ids[rng() % live_ids.size()];
             auto &info = oracle_orders[id];
             PriceT old_price = info.price;
-            PriceT new_price = info.is_bid ? static_cast<PriceT>(1000 + (rng() % 40))
-                                           : static_cast<PriceT>(1100 + (rng() % 40));
+            PriceT new_price = info.is_bid ? static_cast<PriceT>(1000 + (rng() % 3) * TICK_SIZE)
+                                           : static_cast<PriceT>(2000 + (rng() % 3) * TICK_SIZE);
             uint32_t new_qty = 10 + (rng() % 90);
 
             if (info.is_bid)
-            {
                 builder.on_bid_replace(id, old_price, new_price, new_qty);
+            else
+                builder.on_ask_replace(id, old_price, new_price, new_qty);
+
+            if (old_price == new_price && new_qty <= info.qty)
+            {
+                auto &dq = info.is_bid ? ref_bids[old_price] : ref_asks[old_price];
+                auto it = std::find_if(dq.begin(), dq.end(), [&](const Level3Order &o) { return o.order_id == id; });
+                it->qty = new_qty;
+            }
+            else if (info.is_bid)
+            {
                 erase_from_deque(ref_bids, old_price, id);
                 ref_bids[new_price].push_back(Level3Order{id, new_qty});
             }
             else
             {
-                builder.on_ask_replace(id, old_price, new_price, new_qty);
                 erase_from_deque(ref_asks, old_price, id);
                 ref_asks[new_price].push_back(Level3Order{id, new_qty});
             }

@@ -34,7 +34,6 @@ struct Bucket
 template <size_t MAX_BUCKETS, FastSimdElem PriceT, ColumnElem LevelData>
 using BucketPool = Slab<int, Bucket<PriceT, LevelData>, min_slab_size<int, Bucket<PriceT, LevelData>>(MAX_BUCKETS)>;
 
-
 template <
     typename Pool,
     typename Pool::value_type::price_type TICK_SIZE,
@@ -112,31 +111,6 @@ private:
         }();
         [[assume(slot < 64)]];
         return {bucket_id, slot};
-    }
-
-    static __m512i div_tick(__m512i vdiff)
-    {
-        if constexpr (TICK_SIZE == 1)
-        {
-            return vdiff;
-        }
-        else
-        {
-            const __m512i vmagic = _mm512_set1_epi64(((1ULL << 52) + TICK_SIZE - 1) / TICK_SIZE);
-            const __m512i vzero = _mm512_setzero_si512();
-            if constexpr (sizeof(PriceT) == 8)
-            {
-                return _mm512_madd52hi_epu64(vzero, vdiff, vmagic);
-            }
-            if constexpr (sizeof(PriceT) == 4)
-            {
-                __m512i veven = _mm512_and_si512(vdiff, _mm512_set1_epi64(0xFFFFFFFFULL));
-                __m512i vodd = _mm512_srli_epi64(vdiff, 32);
-                __m512i qeven = _mm512_madd52hi_epu64(vzero, veven, vmagic);
-                __m512i qodd = _mm512_slli_epi64(_mm512_madd52hi_epu64(vzero, vodd, vmagic), 32);
-                return _mm512_or_si512(qeven, qodd);
-            }
-        }
     }
 
     using HashMap = SimdBucketHashMap<PriceT, uint32_t, Pool::max_size() * 2,
@@ -292,32 +266,36 @@ public:
         });
 
         auto pmask = _bzhi_u32(UINT32_MAX, count);
-        __m512i vslots = [&]
-        { 
+        auto vdiff = [&]
+        {
             const auto *bytes = reinterpret_cast<const std::byte *>(src.template column<0>().regs) + src_offset * sizeof(PriceT);
-            __m512i vprices = PTr::loadu(pmask, bytes);
-            __m512i vbase = PTr::set(bucket_base(bucket_id));
-            __m512i vdiff = [&]
+            auto vprices = PTr::loadu(pmask, bytes);
+            auto vbase = PTr::set(bucket_base(bucket_id));
+
+            if constexpr (comp(0, 1))
             {
-                if constexpr (comp(0, 1))
-                {
-                    return PTr::sub(vprices, vbase);
-                }
-                if constexpr (comp(1, 0))
-                {
-                    return PTr::sub(vbase, vprices);
-                }
-            }();
-            return div_tick(vdiff);
+                return PTr::sub(vprices, vbase);
+            }
+            if constexpr (comp(1, 0))
+            {
+                return PTr::sub(vbase, vprices);
+            }
+        }();
+        auto vslots = [&]
+        {
+            if constexpr (TICK_SIZE == 1)
+                return vdiff;
+            else
+                return PTr::div(vdiff, std::cw<TICK_SIZE>);
         }();
 
-        pool[idx].levels.template scatter_from<1, 0>(src, src_offset, count, to_vidx32(vslots, pmask), PTr::slots_to_bitmask(vslots, pmask));
+        src.template scatter_to<1>(pool[idx].levels, src_offset, count, to_vidx32(vslots, pmask), PTr::slots_to_bitmask(vslots, pmask));
     }
 
 
-    // Gathers up to needed levels into dst[dst_offset ..] (col 0 = PriceT, col 1 = LevelData)
+     // Gathers up to needed levels into dst[dst_offset ..] (col 0 = PriceT, col 1 = LevelData)
     template <typename DstLoc, uint32_t DstCap>
-    uint32_t pop_up_to(BasicMaskedArray<DstLoc, DstCap, PriceT, LevelData> &dst, uint32_t dst_offset, uint32_t needed)
+    uint32_t pop_front(BasicMaskedArray<DstLoc, DstCap, PriceT, LevelData> &dst, uint32_t dst_offset, uint32_t needed)
     {
         if (heap.empty())
             return 0;
@@ -333,32 +311,48 @@ public:
         uint64_t take = levels.lowest_n_mask(needed);
         [[assume(take != 0)]];
 
-        uint32_t cnt = std::popcount(take);
-        auto pmask = _bzhi_u32(UINT32_MAX, cnt);
-
-        levels.template gather_to<0, 1>(dst, dst_offset, take);
-
-       __m512i vslots = PTr::cvtepu8(Avx512Ops<1>::compress(take, Avx512Ops<1>::iota()));
-
-        __m512i voff = [&]() -> __m512i
+        dst.gather_lanes(dst_offset, take, Overloaded
         {
-            if constexpr (TICK_SIZE == 1)
-                return vslots;
-            else
-                return PTr::mullo(vslots, PTr::set(TICK_SIZE));
-        }();
+            [&]<size_t Col>(__m512i vslots_u8, uint32_t lane_mask) -> __m512i
+            {
+                if constexpr (Col == 0)
+                {                    
+                    auto voff = [&]() -> __m512i
+                    {
+                        auto vslots = PTr::cvtepu8(vslots_u8);
+                        if constexpr (TICK_SIZE == 1)
+                            return vslots;
+                        else
+                            return PTr::mullo(vslots, PTr::set(TICK_SIZE));
+                    }();
 
-        __m512i vbase = PTr::set(bucket_base(bucket.bucket_id));
-        __m512i vprices = [&]() -> __m512i
-        {
-            if constexpr (comp(0, 1))
-                return PTr::add(vbase, voff);
-            if constexpr (comp(1, 0))
-                return PTr::sub(vbase, voff);
-        }();
-
-        auto *dst_price_bytes = reinterpret_cast<std::byte *>(dst.template column<0>().regs) + dst_offset * sizeof(PriceT);
-        PTr::storeu(dst_price_bytes, pmask, vprices);
+                    auto vbase = PTr::set(bucket_base(bucket.bucket_id));
+                    if constexpr (comp(0, 1))
+                        return PTr::add(vbase, voff);
+                    if constexpr (comp(1, 0))
+                        return PTr::sub(vbase, voff);
+                }
+                else
+                {
+                    using DTr = RegTraits<LevelData>;
+                    return DTr::gather_u32_idx(lane_mask, Avx512Ops<4>::cvtepu8(vslots_u8), levels.template column<0>().regs);
+                }
+            },
+            [&]<size_t Col>(uint32_t slot)
+            {
+                if constexpr (Col == 0)
+                {
+                    if constexpr (comp(0, 1))
+                        return static_cast<PriceT>(bucket_base(bucket.bucket_id) + slot * TICK_SIZE);
+                    if constexpr (comp(1, 0))
+                        return static_cast<PriceT>(bucket_base(bucket.bucket_id) - slot * TICK_SIZE);
+                }
+                else
+                {
+                    return std::move(levels.template column<0>().get(slot));
+                }
+            }
+        });
 
         levels.erase_mask(take);
         if (levels.is_empty())
@@ -367,8 +361,7 @@ public:
             map.erase(bucket.bucket_id);
             pool.deallocate(idx);
         }
-
-        return cnt;
+        return std::popcount(take);
     }
 
 };

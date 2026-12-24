@@ -116,21 +116,14 @@ class BlockHeap
             
             RawKey best_raw = [&]()  -> RawKey
             {
-                if constexpr (sizeof(RawKey) == 8)
+                if constexpr (sizeof(RawKey) == 8 || sizeof(RawKey) == 4)
                 {
+                    using Ops = Avx512Ops<sizeof(RawKey)>;
                     __m512i vchild = std::bit_cast<__m512i>(children);
                     if constexpr (comp(0, 1))
-                        return _mm512_reduce_min_epu64(vchild);
+                        return Ops::reduce_min(vchild);
                     if constexpr (comp(1, 0))
-                        return _mm512_reduce_max_epu64(vchild);
-                }
-                else if constexpr (sizeof(RawKey) == 4)
-                {
-                    __m512i vchild = std::bit_cast<__m512i>(children);
-                    if constexpr (comp(0, 1))
-                        return _mm512_reduce_min_epu32(vchild);
-                    if constexpr (comp(1, 0))
-                        return _mm512_reduce_max_epu32(vchild);
+                        return Ops::reduce_max(vchild);
                 }
                 else
                 {

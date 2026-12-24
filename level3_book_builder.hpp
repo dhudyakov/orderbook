@@ -12,12 +12,6 @@
 #include "hash_map.hpp"
 #include "order_chunk.hpp"
     
-template <class... Ts>
-struct Overloaded : Ts...
-{
-    using Ts::operator()...;
-};
-
 template <
     std::unsigned_integral PriceT,
     PriceT TICK_SIZE,
@@ -92,14 +86,19 @@ private:
         auto [chunk_idx, slot] = unpack_handle(handle);
         auto &chunk = chunks[chunk_idx];
         chunk.erase(slot);
-        if (!chunk.is_empty())
-            return;
 
-        bool level_empty = false;
-        book.update(price, [&](Level3Queue &q) { level_empty = q.unlink(chunks, chunk); });
-        chunks.deallocate(chunk_idx);
-        if (level_empty)
-            book.remove(price);
+        if (chunk.is_empty()) [[unlikely]]
+        {
+            bool level_empty = false;
+            book.update(price, [&](Level3Queue &q) { level_empty = q.unlink(chunks, chunk); });
+            chunks.deallocate(chunk_idx);
+            if (level_empty)
+                book.remove(price);
+            return;
+        }
+
+        if (!chunk.is_dense() && !book.is_top(price)) [[unlikely]]
+            try_compact(chunk_idx);
     }
 
     template <typename BookT>
@@ -125,6 +124,51 @@ private:
             val = MapValue{next_handle, std::forward<decltype(new_meta)>(new_meta)...};
         });
     }
+
+    [[gnu::noinline, gnu::cold]]
+    void try_compact(uint32_t chunk_idx)
+    {
+        auto &chunk = chunks[chunk_idx];
+        auto update_handle = [&](uint32_t target_chunk)
+        {
+            return [&, target_chunk](OrderIdT id, uint32_t new_slot)
+            {
+                orders.modify(id, [&](MapValue &val)
+                {
+                    std::get<0>(val) = pack_handle(target_chunk, new_slot);
+                });
+            };
+        };
+
+        uint32_t prev_idx = chunk.prev;
+        uint32_t next_idx = chunk.next;
+
+        if (prev_idx != ChunkType::INVALID_IDX &&
+            next_idx != ChunkType::INVALID_IDX &&
+            chunks[prev_idx].orders.count() <= ChunkType::COMPACT_LANES)
+        {
+            auto &prev_chunk = chunks[prev_idx];
+            prev_chunk.template merge_from<0>(chunk, update_handle(prev_idx));
+            prev_chunk.next = next_idx;
+            chunks[next_idx].prev = prev_idx;
+            chunks.deallocate(chunk_idx);
+            return;
+        }
+
+        chunk.template compact<0>(update_handle(chunk_idx));
+
+        if (next_idx != ChunkType::INVALID_IDX &&
+            chunks[next_idx].next != ChunkType::INVALID_IDX &&
+            chunks[next_idx].orders.count() <= ChunkType::COMPACT_LANES)
+        {
+            auto &next_chunk = chunks[next_idx];
+            chunk.template merge_from<0>(next_chunk, update_handle(chunk_idx));
+            chunk.next = next_chunk.next;
+            chunks[next_chunk.next].prev = chunk_idx;
+            chunks.deallocate(next_idx);
+        }
+    }
+
 
 public:
     Level3BookBuilder() = default;

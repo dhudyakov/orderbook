@@ -333,7 +333,7 @@ public:
                 };
                 return [&]<std::size_t... L>(std::index_sequence<L...>) noexcept
                 {
-                    return _mm512_set_epi32(count_at.template operator()<Q_LANES - 1 - L>()...);
+                    return Avx512Ops<4>::set(count_at.template operator()<L>()...);
                 }(std::make_index_sequence<Q_LANES>{});
             });
         };

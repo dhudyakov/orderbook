@@ -255,7 +255,7 @@ void test_masked_array_suite(const char *label)
         for (uint32_t i = 0; i < N; ++i)
             slot_bits |= (1ULL << dst_slots[i]);
 
-        bucket.template scatter_from<1, 0>(arr, 0, N, _mm512_load_si512(dst_slots), slot_bits);
+        arr.template scatter_to<1>(bucket, 0, N, _mm512_load_si512(dst_slots), slot_bits);
         assert(bucket.active_mask == slot_bits);
 
         for (uint32_t i = 0; i < N; ++i)
@@ -270,11 +270,34 @@ void test_masked_array_suite(const char *label)
         auto &dst = dst_holder.get();
 
         constexpr uint32_t DST_OFFSET = 3;
-        bucket.template gather_to<0, 1>(dst, DST_OFFSET, slot_bits);
+        dst.gather_lanes(DST_OFFSET, slot_bits, Overloaded{
+            [&]<size_t Col>(__m512i vslots_u8, uint32_t lane_mask) -> __m512i
+            {
+                if constexpr (Col == 0)
+                {
+                    using PTr = RegTraits<PriceT>;
+                    return PTr::add(PTr::set(PriceT{5000}), PTr::cvtepu8(vslots_u8));
+                }
+                else
+                {
+                    using DTr   = RegTraits<LevelData>;
+                    __m512i idx = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(vslots_u8));
+                    return DTr::gather_u32_idx(lane_mask, idx, bucket.template column<0>().regs);
+                }
+            },
+            [&]<size_t Col>(uint32_t slot)
+            {
+                if constexpr (Col == 0)
+                    return static_cast<PriceT>(5000 + slot);
+                else
+                    return std::move(bucket.template column<0>().get(slot));
+            }
+        });
         assert(dst.active_mask == (((1ULL << N) - 1) << DST_OFFSET));
 
         for (uint32_t i = 0; i < N; ++i)
         {
+            assert(dst.template get<0>(DST_OFFSET + i) == static_cast<PriceT>(5000 + dst_slots[i]));
             auto expected = make_val(200 + i).second;
             assert(dst.template get<1>(DST_OFFSET + i) == expected);
         }
@@ -385,7 +408,7 @@ void test_masked_array_general_suite()
         // Scatter 2 levels (indices 1 and 2) into sparse bucket slots 5 and 19
         alignas(64) uint32_t slots[16]{5, 19};
         uint64_t slot_bits = (1ULL << 5) | (1ULL << 19);
-        bucket.template scatter_from<1, 0>(src, 1, 2, _mm512_load_si512(slots), slot_bits);
+        src.template scatter_to<1>(bucket, 1, 2, _mm512_load_si512(slots), slot_bits);
 
         assert(bucket.count() == 2);
         assert(bucket.template get<0>(5).id == 4 && bucket.template get<0>(5).orders.size() == 2);
@@ -397,7 +420,22 @@ void test_masked_array_general_suite()
 
         // Gather from sparse bucket slots into dst at offset 1
         dst.insert(0, 999ULL, TrackedOrderList{9, {99}});
-        bucket.template gather_to<0, 1>(dst, 1, slot_bits);
+        dst.gather_lanes(1, slot_bits, Overloaded
+        {
+            [&]<size_t Col>(__m512i vslots_u8, uint32_t) -> __m512i
+            {
+                using PTr = RegTraits<uint64_t>;
+                return PTr::add(PTr::set(2000ULL), PTr::cvtepu8(vslots_u8));
+            },
+            [&]<size_t Col>(uint32_t slot)
+            {
+                if constexpr (Col == 0)
+                    return 2000ULL + slot;
+                else
+                    return std::move(bucket.template column<0>().get(slot));
+            }
+        });
+
         bucket.erase_mask(slot_bits);
 
         assert(bucket.is_empty());
@@ -405,9 +443,9 @@ void test_masked_array_general_suite()
         assert(bucket.template get<0>(19).id == 0 && bucket.template get<0>(19).orders.empty());
 
         assert(dst.count() == 3);
+        assert(dst.template get<0>(1) == 2005ULL);
+        assert(dst.template get<0>(2) == 2019ULL);
         assert(dst.template get<1>(0).id == 9);
-        assert(dst.template get<1>(1).id == 4 && dst.template get<1>(1).orders.size() == 2);
-        assert(dst.template get<1>(2).id == 2 && dst.template get<1>(2).orders.size() == 3);
 
         // remove shifts remaining elements and resets vacated tail slot
         dst.remove(1);
@@ -537,6 +575,229 @@ void test_masked_array_for_each()
     std::println("[PASS] test_masked_array_for_each (USE_PTR={})", USE_PTR);
 }
 
+template <bool USE_PTR = false>
+void test_masked_array_gather_and_self_compact()
+{
+    // 1. Multi-column SIMD gather_to (src -> dst) and self-gather compaction (arr -> arr)
+    {
+        TestArrayHolder<USE_PTR, 64, uint64_t, uint32_t> src_h;
+        TestArrayHolder<USE_PTR, 64, uint64_t, uint32_t> dst_h;
+        auto &src = src_h.get();
+        auto &dst = dst_h.get();
+
+        // Sparse slots across all 8 registers of 64-slot chunk
+        constexpr uint32_t sparse[] = {0, 1, 7, 15, 31, 47, 63};
+        for (uint32_t i = 0; i < 7; ++i)
+            src.set(sparse[i], 100ULL + i, 10u + i);
+
+        // Cross-array sparse gather_to at dst_offset = 4
+        uint64_t cross_moved = src.gather_to(dst, 4, src.active_mask);
+        assert(cross_moved == (_bzhi_u64(UINT64_MAX, 7) << 4));
+        assert(dst.active_mask == cross_moved);
+        for (uint32_t i = 0; i < 7; ++i)
+        {
+            assert(dst.template get<0>(4 + i) == 100ULL + i);
+            assert(dst.template get<1>(4 + i) == 10u + i);
+        }
+
+        // In-place self-gather compaction to slot 0 (skips unchanged prefix {0, 1}, moves 5 tail items to {2..6})
+        uint64_t self_moved = src.gather_to(src, 0, src.active_mask);
+        assert(self_moved == (_bzhi_u64(UINT64_MAX, 5) << 2));
+        assert(src.active_mask == _bzhi_u64(UINT64_MAX, 7));
+        for (uint32_t i = 0; i < 7; ++i)
+        {
+            assert(src.template get<0>(i) == 100ULL + i);
+            assert(src.template get<1>(i) == 10u + i);
+        }
+
+        // Second self-gather when already densely packed (moved == 0 -> returns 0)
+        uint64_t noop_moved = src.gather_to(src, 0, src.active_mask);
+        assert(noop_moved == 0ULL);
+        assert(src.active_mask == _bzhi_u64(UINT64_MAX, 7));
+        for (uint32_t i = 0; i < 7; ++i)
+        {
+            assert(src.template get<0>(i) == 100ULL + i);
+            assert(src.template get<1>(i) == 10u + i);
+        }
+
+        // Cross-array dense-source fast-path gather_to ((src_mask & (src_mask + 1)) == 0)
+        dst.clear();
+        uint64_t dense_moved = src.gather_to(dst, 2, src.active_mask);
+        assert(dense_moved == (_bzhi_u64(UINT64_MAX, 7) << 2));
+        assert(dst.active_mask == dense_moved);
+        for (uint32_t i = 0; i < 7; ++i)
+        {
+            assert(dst.template get<0>(2 + i) == 100ULL + i);
+            assert(dst.template get<1>(2 + i) == 10u + i);
+        }
+    }
+
+    // 2. Non-zero dst_offset self-gather with subset take_mask (preserves unselected live elements)
+    {
+        TestArrayHolder<USE_PTR, 16, uint64_t, TrackedOrderList> arr_h;
+        auto &arr = arr_h.get();
+
+        // Unselected live elements at slots 0 and 1
+        arr.set(0, 10ULL, TrackedOrderList{10, {1}});
+        arr.set(1, 11ULL, TrackedOrderList{11, {2}});
+
+        // Subset take_mask at dst_offset = 2 with dense prefix {2, 3} and sparse tail {6, 9}
+        arr.set(2, 20ULL, TrackedOrderList{20, {20, 21}});
+        arr.set(3, 21ULL, TrackedOrderList{21, {22}});
+        arr.set(6, 22ULL, TrackedOrderList{22, {23, 24, 25}});
+        arr.set(9, 23ULL, TrackedOrderList{23, {26}});
+
+        uint64_t subset       = (1ULL << 2) | (1ULL << 3) | (1ULL << 6) | (1ULL << 9);
+        uint64_t subset_moved = arr.gather_to(arr, 2, subset);
+
+        // Slots {2, 3} stayed; 2 items {6, 9} moved to {4, 5}
+        assert(subset_moved == (_bzhi_u64(UINT64_MAX, 2) << 4));
+        assert(arr.active_mask == _bzhi_u64(UINT64_MAX, 6));
+        assert(arr.template get<0>(0) == 10ULL && arr.template get<1>(0).id == 10);
+        assert(arr.template get<0>(1) == 11ULL && arr.template get<1>(1).id == 11);
+        assert(arr.template get<0>(2) == 20ULL && arr.template get<1>(2).id == 20);
+        assert(arr.template get<0>(3) == 21ULL && arr.template get<1>(3).id == 21);
+        assert(arr.template get<0>(4) == 22ULL && arr.template get<1>(4) == (TrackedOrderList{22, {23, 24, 25}}));
+        assert(arr.template get<0>(5) == 23ULL && arr.template get<1>(5) == (TrackedOrderList{23, {26}}));
+
+        // Cross-array dense-source fast-path with non-SIMD TrackedOrderList
+        TestArrayHolder<USE_PTR, 16, uint64_t, TrackedOrderList> dst_h;
+        auto &dst = dst_h.get();
+        uint64_t dense_moved = arr.gather_to(dst, 1, _bzhi_u64(UINT64_MAX, 4));
+        assert(dense_moved == (_bzhi_u64(UINT64_MAX, 4) << 1));
+        assert(dst.active_mask == dense_moved);
+        assert(dst.template get<0>(1) == 10ULL && dst.template get<1>(1).id == 10);
+        assert(dst.template get<0>(2) == 11ULL && dst.template get<1>(2).id == 11);
+        assert(dst.template get<0>(3) == 20ULL && dst.template get<1>(3).id == 20);
+        assert(dst.template get<0>(4) == 21ULL && dst.template get<1>(4).id == 21);
+
+        arr.clear();
+        dst.clear();
+    }
+    assert(TrackedOrderList::live_objects == 0);
+
+    // 3. Full 16-lane compact-source gather_to (uint32_t, src_mask = 0xFFFF -> 1 full ZMM)
+    {
+        TestArrayHolder<USE_PTR, 64, uint32_t> src_h;
+        TestArrayHolder<USE_PTR, 64, uint32_t> dst_h;
+        auto &src = src_h.get();
+        auto &dst = dst_h.get();
+
+        for (uint32_t i = 0; i < 16; ++i)
+            src.set(i, 500u + i);
+
+        uint64_t moved = src.gather_to(dst, 8, src.active_mask);
+        assert(moved == (_bzhi_u64(UINT64_MAX, 16) << 8));
+        assert(dst.active_mask == moved);
+        for (uint32_t i = 0; i < 16; ++i)
+            assert(dst.template get<0>(8 + i) == 500u + i);
+    }
+
+
+    std::println("[PASS] test_masked_array_gather_and_self_compact (USE_PTR={})", USE_PTR);
+}
+
+template <bool USE_PTR = false>
+void test_masked_array_scatter()
+{
+    // 1. Multi-column SIMD scatter_to (src[src_offset ..] -> sparse dst slots)
+    {
+        TestArrayHolder<USE_PTR, 16, uint64_t, uint32_t> src_h;
+        TestArrayHolder<USE_PTR, 64, uint64_t, uint32_t> dst_h;
+        auto &src = src_h.get();
+        auto &dst = dst_h.get();
+
+        for (uint32_t i = 0; i < 10; ++i)
+            src.set(i, 1000ULL + i, 50u + i);
+
+        // Pre-populate an unrelated active slot in dst to verify active_mask |= slot_bits preserves it
+        dst.set(2, 9999ULL, 999u);
+
+        constexpr uint32_t SRC_OFFSET = 3;
+        constexpr uint32_t COUNT      = 6;
+        alignas(64) uint32_t target_slots[16]{0, 7, 8, 19, 32, 63};
+        uint64_t slot_bits = 0;
+        for (uint32_t i = 0; i < COUNT; ++i)
+            slot_bits |= (1ULL << target_slots[i]);
+
+        src.scatter_to(dst, SRC_OFFSET, COUNT, _mm512_load_si512(target_slots), slot_bits);
+        assert(dst.active_mask == (slot_bits | (1ULL << 2)));
+        assert(dst.template get<0>(2) == 9999ULL && dst.template get<1>(2) == 999u);
+
+        for (uint32_t i = 0; i < COUNT; ++i)
+        {
+            assert(dst.template get<0>(target_slots[i]) == 1000ULL + SRC_OFFSET + i);
+            assert(dst.template get<1>(target_slots[i]) == 50u + SRC_OFFSET + i);
+        }
+    }
+
+    // 2. Direct scatter_lanes with mixed SIMD + computed columns
+    {
+        TestArrayHolder<USE_PTR, 64, uint64_t, uint32_t> dst_h;
+        auto &dst = dst_h.get();
+
+        constexpr uint32_t COUNT = 4;
+        alignas(64) uint32_t target_slots[16]{1, 14, 29, 55};
+        uint64_t slot_bits = 0;
+        for (uint32_t i = 0; i < COUNT; ++i)
+            slot_bits |= (1ULL << target_slots[i]);
+
+        __m512i vidx32 = _mm512_load_si512(target_slots);
+        dst.scatter_lanes(COUNT, vidx32, slot_bits, Overloaded{
+            [&]<size_t Col>(std::true_type, uint32_t) -> __m512i
+            {
+                if constexpr (Col == 0)
+                    return _mm512_add_epi64(_mm512_set1_epi64(7000ULL), _mm512_cvtepu32_epi64(_mm512_castsi512_si256(vidx32)));
+                else
+                    return _mm512_mullo_epi32(vidx32, _mm512_set1_epi32(10));
+            },
+            [&]<size_t Col>(uint32_t i)
+            {
+                if constexpr (Col == 0)
+                    return 7000ULL + target_slots[i];
+                else
+                    return target_slots[i] * 10u;
+            }
+        });
+
+        assert(dst.active_mask == slot_bits);
+        for (uint32_t i = 0; i < COUNT; ++i)
+        {
+            assert(dst.template get<0>(target_slots[i]) == 7000ULL + target_slots[i]);
+            assert(dst.template get<1>(target_slots[i]) == target_slots[i] * 10u);
+        }
+    }
+
+    // 3. Multi-column scatter_to with non-SIMD move-only TrackedOrderList (leak & move verification)
+    {
+        TestArrayHolder<USE_PTR, 16, uint64_t, TrackedOrderList> src_h;
+        TestArrayHolder<USE_PTR, 64, uint64_t, TrackedOrderList> dst_h;
+        auto &src = src_h.get();
+        auto &dst = dst_h.get();
+
+        src.set(0, 10ULL, TrackedOrderList{1, {10, 11}});
+        src.set(1, 20ULL, TrackedOrderList{2, {20, 21, 22}});
+        src.set(2, 30ULL, TrackedOrderList{3, {30}});
+
+        alignas(64) uint32_t target_slots[16]{4, 18, 45};
+        uint64_t slot_bits = (1ULL << 4) | (1ULL << 18) | (1ULL << 45);
+
+        src.scatter_to(dst, 0, 3, _mm512_load_si512(target_slots), slot_bits);
+        assert(dst.active_mask == slot_bits);
+        assert(dst.template get<0>(4) == 10ULL && dst.template get<1>(4) == (TrackedOrderList{1, {10, 11}}));
+        assert(dst.template get<0>(18) == 20ULL && dst.template get<1>(18) == (TrackedOrderList{2, {20, 21, 22}}));
+        assert(dst.template get<0>(45) == 30ULL && dst.template get<1>(45) == (TrackedOrderList{3, {30}}));
+
+        // Source non-SIMD elements were moved from
+        assert(src.template get<1>(0).orders.empty());
+        assert(src.template get<1>(1).orders.empty());
+        assert(src.template get<1>(2).orders.empty());
+    }
+
+    assert(TrackedOrderList::live_objects == 0);
+    std::println("[PASS] test_masked_array_scatter (USE_PTR={})", USE_PTR);
+}
+
 void test_masked_array()
 {
     auto check_no_leaks = []() { assert(TrackedOrderList::live_objects == 0); };
@@ -560,6 +821,8 @@ void test_masked_array()
         check_no_leaks();
 
         test_masked_array_general_suite<USE_PTR>();
+        test_masked_array_gather_and_self_compact<USE_PTR>();
+        test_masked_array_scatter<USE_PTR>();
         test_masked_array_for_each<USE_PTR>();
     }
 }

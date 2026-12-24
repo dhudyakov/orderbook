@@ -164,7 +164,7 @@ void test_spill_book_suite(const char *label)
         assert(book.best_price() == expected_best_price());
     }
 
-    // 4. Partial pop_up_to (needed = 3 < LANES) followed by full-batch drains (needed = LANES)
+    // 4. Partial pop (needed = 3 < LANES) followed by full-batch drains (needed = LANES)
     uint32_t step = 0;
     while (!ref.empty())
     {
@@ -174,7 +174,7 @@ void test_spill_book_suite(const char *label)
         constexpr uint32_t DST_OFFSET = 3;
         uint32_t req = (step++ % 3 == 0) ? 3U : LANES;
 
-        uint32_t cnt = book.pop_up_to(dst, DST_OFFSET, req);
+        uint32_t cnt = book.pop_front(dst, DST_OFFSET, req);
         assert(cnt > 0 && cnt <= req);
         assert(dst.active_mask == (_bzhi_u64(UINT64_MAX, cnt) << DST_OFFSET));
 
@@ -230,7 +230,7 @@ void test_shared_pool_both_sides(const char *label)
     while (!asks.empty())
     {
         dst.clear();
-        asks.pop_up_to(dst, 0, AskBook::BATCH_LANES);
+        asks.pop_front(dst, 0, AskBook::BATCH_LANES);
     }
 
     for (uint32_t b = 65; b <= 128; ++b)
@@ -243,7 +243,7 @@ void test_shared_pool_both_sides(const char *label)
     while (!bids.empty())
     {
         dst.clear();
-        drained += bids.pop_up_to(dst, 0, BidBook::BATCH_LANES);
+        drained += bids.pop_front(dst, 0, BidBook::BATCH_LANES);
     }
     assert(drained == 128);
     std::println("[PASS] {}", label);

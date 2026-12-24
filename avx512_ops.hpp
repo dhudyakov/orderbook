@@ -80,6 +80,14 @@ struct Avx512Ops<8>
     static __m512i srlv(MaskT k, __m512i v, __m512i cnt) noexcept { return _mm512_maskz_srlv_epi64(k, v, cnt); }
     static __m512i srlv(__m512i src, MaskT k, __m512i v, __m512i cnt) noexcept { return _mm512_mask_srlv_epi64(src, k, v, cnt); }
 
+    static __m512i slli(__m512i v, unsigned int imm) noexcept { return _mm512_slli_epi64(v, imm); }
+    static __m512i slli(MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_maskz_slli_epi64(k, v, imm); }
+    static __m512i slli(__m512i src, MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_mask_slli_epi64(src, k, v, imm); }
+
+    static __m512i srli(__m512i v, unsigned int imm) noexcept { return _mm512_srli_epi64(v, imm); }
+    static __m512i srli(MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_maskz_srli_epi64(k, v, imm); }
+    static __m512i srli(__m512i src, MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_mask_srli_epi64(src, k, v, imm); }
+
     static MaskT cmpeq(__m512i a, __m512i b) noexcept { return _mm512_cmpeq_epu64_mask(a, b); }
     static MaskT cmpeq(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpeq_epu64_mask(k, a, b); }
 
@@ -177,6 +185,13 @@ struct Avx512Ops<8>
     {
         return _mm512_add_epi64(acc64, _mm512_maskz_cvtepu32_epi64(k, _mm512_castsi512_si256(v32)));
     }
+    
+    static __m512i div(__m512i v, auto divisor) noexcept
+    {
+        constexpr uint64_t magic = ((1ULL << 52) + divisor - 1) / divisor;
+        return _mm512_madd52hi_epu64(_mm512_setzero_si512(), v, _mm512_set1_epi64(magic));
+    }
+
 };
 
 template <>
@@ -246,6 +261,14 @@ struct Avx512Ops<4>
     static __m512i srlv(__m512i v, __m512i cnt) noexcept { return _mm512_srlv_epi32(v, cnt); }
     static __m512i srlv(MaskT k, __m512i v, __m512i cnt) noexcept { return _mm512_maskz_srlv_epi32(k, v, cnt); }
     static __m512i srlv(__m512i src, MaskT k, __m512i v, __m512i cnt) noexcept { return _mm512_mask_srlv_epi32(src, k, v, cnt); }
+
+    static __m512i slli(__m512i v, unsigned int imm) noexcept { return _mm512_slli_epi32(v, imm); }
+    static __m512i slli(MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_maskz_slli_epi32(k, v, imm); }
+    static __m512i slli(__m512i src, MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_mask_slli_epi32(src, k, v, imm); }
+
+    static __m512i srli(__m512i v, unsigned int imm) noexcept { return _mm512_srli_epi32(v, imm); }
+    static __m512i srli(MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_maskz_srli_epi32(k, v, imm); }
+    static __m512i srli(__m512i src, MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_mask_srli_epi32(src, k, v, imm); }
 
     static MaskT cmpeq(__m512i a, __m512i b) noexcept { return _mm512_cmpeq_epu32_mask(a, b); }
     static MaskT cmpeq(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpeq_epu32_mask(k, a, b); }
@@ -344,6 +367,19 @@ struct Avx512Ops<4>
         __m512i odd = _mm512_srli_epi64(q, 32);
         return _mm512_add_epi64(acc64, _mm512_add_epi64(even, odd));
     }
+
+    static __m512i div(__m512i v, auto divisor) noexcept
+    {
+        constexpr uint64_t magic = ((1ULL << 52) + divisor - 1) / divisor;
+        const __m512i vmagic = _mm512_set1_epi64(magic);
+        const __m512i vzero  = _mm512_setzero_si512();
+        __m512i veven = _mm512_and_si512(v, _mm512_set1_epi64(0xFFFFFFFFULL));
+        __m512i vodd  = _mm512_srli_epi64(v, 32);
+        __m512i qeven = _mm512_madd52hi_epu64(vzero, veven, vmagic);
+        __m512i qodd  = _mm512_slli_epi64(_mm512_madd52hi_epu64(vzero, vodd, vmagic), 32);
+        return _mm512_or_si512(qeven, qodd);
+    }
+
 };
 
 template <>

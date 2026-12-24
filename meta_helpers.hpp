@@ -10,6 +10,12 @@
 #include <utility>
 #include <vector>
 
+template <class... Ts>
+struct Overloaded : Ts...
+{
+    using Ts::operator()...;
+};
+
 template <std::unsigned_integral T>
 constexpr T align_up(T value, T alignment) noexcept
 {
@@ -30,7 +36,8 @@ struct StructTuple
     consteval
     {
         unsigned i = 0;
-        std::meta::define_aggregate(^^Type, {
+        std::meta::define_aggregate(^^Type, 
+        {
             std::meta::data_member_spec(^^Ts, {.name = member_name(i++), .alignment = {}, .bit_width = {}, .no_unique_address = false})...
         });
     }
