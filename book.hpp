@@ -64,10 +64,8 @@ public:
         [[assume(has_dense_top() && top.count() == TOP_CAPACITY)]];
         __m512i last_reg = top.template column<0>().regs[P_REGS - 1];
         PriceT worst_p = PTr::lane0(PTr::alignr_right1(last_reg, last_reg));
-        if constexpr (TICK_SIZE > 1)
-            [[assume(worst_p % TICK_SIZE == 0)]];
         
-        auto same_mask = [&]
+        auto same_mask = [=]
         {
             PriceT bucket_id = worst_p / (TICK_SIZE << 6);
             if constexpr (comp(0, 1))
@@ -81,6 +79,7 @@ public:
                 return PTr::cmple(~typename PTr::MaskT{0}, last_reg, PTr::set(hi));
             }
         }();
+
         uint32_t count = std::min<uint32_t>(std::popcount(same_mask), MAX_SPILL);
         [[assume(count > 0 && count <= MAX_SPILL)]];
         uint32_t offset = TOP_CAPACITY - count;
@@ -122,6 +121,12 @@ public:
         return top.template find<0>(price, comp).second;
     }
 
+    void clear() noexcept
+    {
+        top.clear();
+        spill.clear();
+    }
+
     void insert(PriceT price, LevelData data)
     {
         auto [pos, _] = top.find(price, comp);
@@ -137,8 +142,6 @@ public:
     void insert_or_update(PriceT price, std::invocable<LevelData &> auto &&fn)
     {
         [[assume(has_dense_top())]];
-        if constexpr (TICK_SIZE > 1)
-            [[assume(price % TICK_SIZE == 0)]];
 
         auto [pos, found] = top.find(price, comp);
         if (found)
@@ -176,17 +179,15 @@ public:
         spill.insert_or_update_level(price, std::forward<decltype(fn)>(fn));
     }
 
-    void remove(PriceT price)
+    LevelData remove(PriceT price)
     {
-        auto [pos, _] = top.find(price, comp); 
-        remove_at(pos, price);
+        auto [pos, _] = top.find(price, comp);
+        return remove_at(pos, price);
     }
     
     void insert_at(uint32_t level_idx, PriceT price, LevelData data)
     {
         [[assume(has_dense_top())]];
-        if constexpr (TICK_SIZE > 1)
-            [[assume(price % TICK_SIZE == 0)]];
 
         if (uint32_t cnt = top.count(); level_idx < cnt)
         {
@@ -210,8 +211,6 @@ public:
     void update_at(uint32_t level_idx, PriceT price, std::invocable<LevelData &> auto &&fn)
     {
         [[assume(has_dense_top() && level_idx <= top.count())]];
-        if constexpr (TICK_SIZE > 1)
-            [[assume(price % TICK_SIZE == 0)]];
 
         if (level_idx < top.count())
         {
@@ -221,19 +220,19 @@ public:
         spill.update_level(price, std::forward<decltype(fn)>(fn));
     }
 
-    void remove_at(uint32_t level_idx, PriceT price)
+    LevelData remove_at(uint32_t level_idx, PriceT price)
     {
         [[assume(has_dense_top() && level_idx <= top.count())]];
-        if constexpr (TICK_SIZE > 1)
-            [[assume(price % TICK_SIZE == 0)]];
 
         if (level_idx < top.count())
         {
+            LevelData old = top.template get<1>(level_idx);
             top.remove(level_idx);
             maybe_refill();
-            return;
+            return old;
         }
         spill.remove_level(price);
+        return {};
     }
 
     template <std::invocable<PriceT, LevelData &> ConsumeLevelFn>
@@ -241,8 +240,6 @@ public:
     void sweep(PriceT limit_price, ConsumeLevelFn &&consume_level)
     {
         [[assume(has_dense_top())]];
-        if constexpr (TICK_SIZE > 1)
-            [[assume(limit_price % TICK_SIZE == 0)]];
 
         while (!empty())
         {
@@ -254,7 +251,7 @@ public:
             }
             
             std::pair<bool, bool> step{};
-            top.template update<1>(0, [&](LevelData &data)
+            top.template update<1>(0, [=, &step, &consume_level](LevelData &data)
             { 
                 step = std::forward<ConsumeLevelFn>(consume_level)(best_p, data); 
             });

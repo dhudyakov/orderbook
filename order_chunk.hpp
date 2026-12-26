@@ -227,12 +227,13 @@ struct Level3Queue
     {
         self.for_each_chunk(chunks, [&](uint32_t c, auto &chunk)
         {
-            chunk.for_each([&](uint32_t slot, auto &&...elems)
+            chunk.for_each([=, &fn](uint32_t slot, auto &&...elems)
             {
                 std::forward<decltype(fn)>(fn)(c, slot, std::forward<decltype(elems)>(elems)...);
             });
         });
     }
+
 
     template <size_t QtyCol = 0>
     auto consume(auto &pool, auto qty, auto &&on_order)

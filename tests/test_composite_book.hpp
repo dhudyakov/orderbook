@@ -14,6 +14,21 @@
 #include <vector>
 #include "../composite_book.hpp"
 
+template <typename CB>
+void verify_composite_top_matches_merge(const CB &cb, const char *ctx)
+{
+    auto expected = cb.merge_top();
+    const auto &actual = cb.merged_top(); // or cb.top if accessible in test
+    assert(actual.count() == expected.count() && ctx);
+    for (uint32_t i = 0; i < expected.count(); ++i)
+    {
+        assert(actual.template get<0>(i) == expected.template get<0>(i) && ctx);
+        assert(actual.template get<1>(i) == expected.template get<1>(i) && ctx);
+        assert(actual.template get<2>(i) == expected.template get<2>(i) && ctx);
+    }
+}
+
+
 template <uint32_t TOP_SIZE, typename Compare, typename... Specs>
 void test_composite_random_suite(const char *label)
 {
@@ -23,10 +38,26 @@ void test_composite_random_suite(const char *label)
     constexpr uint32_t N = CB::NUM_VENUES;
 
     CB cb;
-    assert(cb.merge_top().is_empty());
+    cb.merge_top();
+    assert(cb.merged_top().is_empty());
 
     std::array<std::map<uint64_t, QtyT, Compare>, N> venue_refs{};
     std::mt19937_64 rng(4242);
+
+    auto check_against_expected = [&](const auto &expected)
+    {
+        const auto &got = cb.merged_top();
+        uint32_t exp_cnt = std::min<uint32_t>(static_cast<uint32_t>(expected.size()), TOP_SIZE);
+        assert(got.count() == exp_cnt);
+
+        auto it = expected.begin();
+        for (uint32_t i = 0; i < exp_cnt; ++i, ++it)
+        {
+            assert(got.template get<0>(i) == it->first);
+            assert(got.template get<1>(i) == it->second.first);
+            assert(got.template get<2>(i) == it->second.second);
+        }
+    };
 
     auto verify = [&]()
     {
@@ -46,17 +77,13 @@ void test_composite_random_suite(const char *label)
             }
         }
 
-        auto got = cb.merge_top();
-        uint32_t exp_cnt = std::min<uint32_t>(static_cast<uint32_t>(expected.size()), TOP_SIZE);
-        assert(got.count() == exp_cnt);
+        // 1. Verify incremental top (insert / update / insert_or_update / remove + tail refill)
+        check_against_expected(expected);
 
-        auto it = expected.begin();
-        for (uint32_t i = 0; i < exp_cnt; ++i, ++it)
-        {
-            assert(got.template get<0>(i) == it->first);
-            assert(got.template get<1>(i) == it->second.first);
-            assert(got.template get<2>(i) == it->second.second);
-        }
+        // 2. Wipe top and verify standalone full merge_top() rebuilds the exact same state
+        cb.clear_top();
+        cb.merge_top();
+        check_against_expected(expected);
     };
 
     for (uint32_t step = 0; step < 1500; ++step)
@@ -116,7 +143,9 @@ void test_composite_random_suite(const char *label)
         }
     }
 
-    assert(cb.merge_top().is_empty());
+    assert(cb.merged_top().is_empty());
+    cb.merge_top();
+    assert(cb.merged_top().is_empty());
     std::println("[PASS] {}", label);
 }
 
@@ -130,26 +159,49 @@ inline void test_composite_edge_cases()
         VenueSpec<uint32_t, 10'000U>,
         VenueSpec<uint64_t, 10'000'000ULL>>;
 
-
     static_assert(std::same_as<typename MixedCB::PriceT, uint64_t>);
     static_assert(MixedCB::TICK_SIZE == 10'000'000ULL);
     static_assert(MixedCB::MULTIPLIERS[0] == 100'000ULL);
     static_assert(MixedCB::MULTIPLIERS[1] == 1'000ULL);
     static_assert(MixedCB::MULTIPLIERS[2] == 1ULL);
 
+    auto check_mixed = [](const auto &t)
+    {
+        assert(t.count() == 2);
+        assert(t.template get<0>(0) == 1'000'000'000ULL);
+        assert(t.template get<1>(0) == std::numeric_limits<uint32_t>::max());
+        assert(t.template get<2>(0) == 0b011ULL);
+        assert(t.template get<0>(1) == 1'010'000'000ULL);
+        assert(t.template get<1>(1) == 200U);
+        assert(t.template get<2>(1) == 0b100ULL);
+    };
+
     MixedCB mixed;
     mixed.insert<0>(10'000U, std::numeric_limits<uint32_t>::max() - 10U);
     mixed.insert<1>(1'000'000U, 50U);
     mixed.insert<2>(1'010'000'000ULL, 200U);
 
-    auto top = mixed.merge_top();
-    assert(top.count() == 2);
-    assert(top.template get<0>(0) == 1'000'000'000ULL);
-    assert(top.template get<1>(0) == std::numeric_limits<uint32_t>::max());
-    assert(top.template get<2>(0) == 0b011ULL);
-    assert(top.template get<0>(1) == 1'010'000'000ULL);
-    assert(top.template get<1>(1) == 200U);
-    assert(top.template get<2>(1) == 0b100ULL);
+    // 1. Verify incremental top + standalone full merge_top()
+    check_mixed(mixed.merged_top());
+    mixed.clear_top();
+    mixed.merge_top();
+    check_mixed(mixed.merged_top());
+
+    // 2. Verify update & partial/full remove on shared saturated level
+    mixed.update<1>(1'000'000U, [](uint32_t &q) { q += 25U; });
+    assert(mixed.merged_top().template get<1>(0) == std::numeric_limits<uint32_t>::max());
+    assert(mixed.merged_top().template get<2>(0) == 0b011ULL);
+
+    mixed.remove<0>(10'000U);
+    assert(mixed.merged_top().count() == 2);
+    assert(mixed.merged_top().template get<0>(0) == 1'000'000'000ULL);
+    assert(mixed.merged_top().template get<2>(0) == 0b010ULL);
+
+    mixed.remove<1>(1'000'000U);
+    assert(mixed.merged_top().count() == 1);
+    assert(mixed.merged_top().template get<0>(0) == 1'010'000'000ULL);
+    assert(mixed.merged_top().template get<1>(0) == 200U);
+    assert(mixed.merged_top().template get<2>(0) == 0b100ULL);
 
     using NarrowCB = CompositeBook<
         16,
@@ -158,25 +210,40 @@ inline void test_composite_edge_cases()
         VenueSpec<uint32_t, 100>,
         VenueSpec<uint32_t, 100>>;
 
-
     static_assert(std::same_as<typename NarrowCB::PriceT, uint32_t>);
     static_assert(NarrowCB::MULTIPLIERS[0] == 1U);
     static_assert(NarrowCB::MULTIPLIERS[1] == 1U);
 
+    auto check_narrow = [](const auto &t)
+    {
+        assert(t.count() == 2);
+        assert(t.template get<0>(0) == 50'100U);
+        assert(t.template get<1>(0) == 250U);
+        assert(t.template get<2>(0) == 0b10ULL);
+        assert(t.template get<0>(1) == 50'000U);
+        assert(t.template get<1>(1) == 100U);
+        assert(t.template get<2>(1) == 0b01ULL);
+    };
+
     NarrowCB narrow;
     narrow.insert<0>(50'000U, 100U);
     narrow.insert<1>(50'100U, 250U);
-    auto ntop = narrow.merge_top();
-    assert(ntop.count() == 2);
-    assert(ntop.template get<0>(0) == 50'100U);
-    assert(ntop.template get<1>(0) == 250U);
-    assert(ntop.template get<2>(0) == 0b10ULL);
-    assert(ntop.template get<0>(1) == 50'000U);
-    assert(ntop.template get<1>(1) == 100U);
-    assert(ntop.template get<2>(1) == 0b01ULL);
+
+    // 3. Verify incremental top + standalone full merge_top() on descending (bid) book
+    check_narrow(narrow.merged_top());
+    narrow.clear_top();
+    narrow.merge_top();
+    check_narrow(narrow.merged_top());
+
+    // 4. Verify clear() resets both top and venue books
+    narrow.clear();
+    assert(narrow.merged_top().is_empty());
+    narrow.merge_top();
+    assert(narrow.merged_top().is_empty());
 
     std::println("[PASS] CompositeBook edge cases");
 }
+
 
 inline void test_composite_book()
 {
@@ -219,5 +286,5 @@ inline void test_composite_book()
         VenueSpec<uint64_t, 100ULL>,
         VenueSpec<uint32_t, 100>,
         VenueSpec<uint64_t, 100ULL>>(
-        "CompositeBook 10-venue multi-chunk ask");
+        "CompositeBook 10-venue multi-chunk ask");     
 }

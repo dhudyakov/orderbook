@@ -16,6 +16,14 @@ struct Overloaded : Ts...
     using Ts::operator()...;
 };
 
+template <typename T, template <typename...> typename Tmpl>
+concept is_template = decltype(Overloaded
+{
+    []<typename... U>(const Tmpl<U...> &) { return std::true_type{}; },
+    [](const auto &) { return std::false_type{}; },
+}(std::declval<T>()))::value;
+
+
 template <std::unsigned_integral T>
 constexpr T align_up(T value, T alignment) noexcept
 {

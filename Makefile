@@ -30,7 +30,7 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 run: all
-	$(SDE) -gnr -- $(TARGET)
+	$(SDE) -gnr -ptr-check -- $(TARGET)
 
 san: BUILD_DIR := /tmp/lob_build_san
 san: CXXFLAGS += $(SAN_FLAGS)

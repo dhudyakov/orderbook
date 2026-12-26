@@ -24,10 +24,7 @@ template <
     size_t MAX_LEVELS,
     size_t MAX_ORDERS>
     requires (FastSimdElem<PriceT> &&
-              TICK_SIZE >= 1 &&
-              (TICK_SIZE << 6) < (1ULL << 52) &&
               (std::is_void_v<OrderMeta> || ColumnElem<OrderMeta>) &&
-              EMPTY_ORDER_ID != TOMBSTONE_ORDER_ID &&
               MIN_LEVELS >= 1 &&
               MAX_LEVELS >= MIN_LEVELS &&
               MAX_ORDERS >= 1)
@@ -64,20 +61,20 @@ private:
     }
 
     template <typename BookT>
-    uint32_t append_order(BookT &book, PriceT price, OrderIdT order_id, QtyT qty)
+    std::optional<uint32_t> append_order(BookT &book, PriceT price, OrderIdT order_id, QtyT qty)
     {
-        uint32_t chunk_idx = 0;
-        uint32_t slot = 0;
+        std::optional<uint32_t> result;
 
-        book.insert_or_update(price, [&](Level3Queue &q)
+        book.insert_or_update(price, [=, this, &result](Level3Queue &q)
         {
-            chunk_idx = (q.tail != Level3Queue::INVALID_IDX && chunks[q.tail].can_append())
-                            ? q.tail
-                            : q.push_back(chunks, chunks.allocate());
-            slot = chunks[chunk_idx].append(order_id, qty); 
+            uint32_t chunk_idx = (q.tail != Level3Queue::INVALID_IDX && chunks[q.tail].can_append())
+                                     ? q.tail
+                                     : q.push_back(chunks, chunks.allocate());
+            uint32_t slot = chunks[chunk_idx].append(order_id, qty);
+            result = pack_handle(chunk_idx, slot);
         });
 
-        return pack_handle(chunk_idx, slot);
+        return result;
     }
 
     template <typename BookT>
@@ -104,7 +101,7 @@ private:
     template <typename BookT>
     void replace_order(BookT &book, OrderIdT order_id, PriceT old_price, PriceT new_price, QtyT new_qty, auto &&...new_meta)
     {
-        orders.modify(order_id, [&](MapValue &val)
+        orders.erase(order_id, [=, this, &book, &new_meta...](MapValue &val) -> bool
         {
             uint32_t handle = std::get<0>(val);
             if (old_price == new_price)
@@ -115,59 +112,20 @@ private:
                 {
                     chunk.template set<1>(slot, new_qty);
                     val = MapValue{handle, std::forward<decltype(new_meta)>(new_meta)...};
-                    return;
+                    return false; // keep in map
                 }
             }
 
             remove_order(book, old_price, handle);
-            uint32_t next_handle = append_order(book, new_price, order_id, new_qty);
-            val = MapValue{next_handle, std::forward<decltype(new_meta)>(new_meta)...};
+            if (auto next_handle = append_order(book, new_price, order_id, new_qty)) [[likely]]
+            {
+                val = MapValue{*next_handle, std::forward<decltype(new_meta)>(new_meta)...};
+                return false; // keep in map
+            }
+            return true; // erase from map in place (no re-hash)
         });
     }
 
-    [[gnu::noinline, gnu::cold]]
-    void try_compact(uint32_t chunk_idx)
-    {
-        auto &chunk = chunks[chunk_idx];
-        auto update_handle = [&](uint32_t target_chunk)
-        {
-            return [&, target_chunk](OrderIdT id, uint32_t new_slot)
-            {
-                orders.modify(id, [&](MapValue &val)
-                {
-                    std::get<0>(val) = pack_handle(target_chunk, new_slot);
-                });
-            };
-        };
-
-        uint32_t prev_idx = chunk.prev;
-        uint32_t next_idx = chunk.next;
-
-        if (prev_idx != ChunkType::INVALID_IDX &&
-            next_idx != ChunkType::INVALID_IDX &&
-            chunks[prev_idx].orders.count() <= ChunkType::COMPACT_LANES)
-        {
-            auto &prev_chunk = chunks[prev_idx];
-            prev_chunk.template merge_from<0>(chunk, update_handle(prev_idx));
-            prev_chunk.next = next_idx;
-            chunks[next_idx].prev = prev_idx;
-            chunks.deallocate(chunk_idx);
-            return;
-        }
-
-        chunk.template compact<0>(update_handle(chunk_idx));
-
-        if (next_idx != ChunkType::INVALID_IDX &&
-            chunks[next_idx].next != ChunkType::INVALID_IDX &&
-            chunks[next_idx].orders.count() <= ChunkType::COMPACT_LANES)
-        {
-            auto &next_chunk = chunks[next_idx];
-            chunk.template merge_from<0>(next_chunk, update_handle(chunk_idx));
-            chunk.next = next_chunk.next;
-            chunks[next_chunk.next].prev = chunk_idx;
-            chunks.deallocate(next_idx);
-        }
-    }
 
 
 public:
@@ -177,14 +135,24 @@ public:
 
     void on_bid_add(OrderIdT order_id, PriceT price, QtyT qty, auto &&...meta)
     {
-        uint32_t handle = append_order(bids, price, order_id, qty);
-        orders.insert(order_id, handle, std::forward<decltype(meta)>(meta)...);
+        orders.insert(order_id, [=, this, &meta...]() -> std::optional<MapValue>
+        {
+            auto handle = append_order(bids, price, order_id, qty);
+            if (!handle) [[unlikely]]
+                return std::nullopt;
+            return MapValue{*handle, std::forward<decltype(meta)>(meta)...};
+        });
     }
 
     void on_ask_add(OrderIdT order_id, PriceT price, QtyT qty, auto &&...meta)
     {
-        uint32_t handle = append_order(asks, price, order_id, qty);
-        orders.insert(order_id, handle, std::forward<decltype(meta)>(meta)...);
+        orders.insert(order_id, [=, this, &meta...]() -> std::optional<MapValue>
+        {
+            auto handle = append_order(asks, price, order_id, qty);
+            if (!handle) [[unlikely]]
+                return std::nullopt;
+            return MapValue{*handle, std::forward<decltype(meta)>(meta)...};
+        });
     }
 
     void on_modify(OrderIdT order_id, auto &&fn)
@@ -194,7 +162,7 @@ public:
             auto [c, slot] = unpack_handle(std::get<0>(val));
             auto &chunk = chunks[c];
             QtyT qty = chunk.template get<1>(slot);
-            std::apply([&](uint32_t &, auto &...meta) 
+            std::apply([&](uint32_t &, auto &...meta)
             {
                 std::forward<decltype(fn)>(fn)(qty, meta...);
             }, val);
@@ -214,7 +182,7 @@ public:
 
     void on_bid_cancel(OrderIdT order_id, PriceT price)
     {
-        orders.erase(order_id, [&](MapValue &&val)
+        orders.erase(order_id, [=, this](const MapValue &val)
         {
             remove_order(bids, price, std::get<0>(val));
         });
@@ -222,7 +190,7 @@ public:
 
     void on_ask_cancel(OrderIdT order_id, PriceT price)
     {
-        orders.erase(order_id, [&](MapValue &&val)
+        orders.erase(order_id, [=, this](const MapValue &val)
         {
             remove_order(asks, price, std::get<0>(val));
         });
@@ -242,7 +210,7 @@ public:
         {
             if constexpr (pass_meta)
             {
-                orders.find(id_val, [&](const MapValue &val)
+                orders.find(id_val, [=, &fn](const MapValue &val)
                 {
                     std::forward<decltype(fn)>(fn)(id_val, q_val, std::get<1>(val));
                 });
@@ -267,20 +235,20 @@ public:
 
         book.sweep(limit_price, [&](PriceT best_p, Level3Queue &q) -> std::pair<bool, bool>
         {
-            qty = q.template consume<1>(chunks, qty, [&]<bool FullyFilled>(OrderIdT resting_id, QtyT fill_qty)
+            qty = q.template consume<1>(chunks, qty, [=, this, &on_fill]<bool FullyFilled>(OrderIdT resting_id, QtyT fill_qty)
             {
                 if constexpr (pass_meta)
                 {
                     if constexpr (FullyFilled)
                     {
-                        orders.erase(resting_id, [&](MapValue &&val)
+                        orders.erase(resting_id, [=, this, &on_fill](const MapValue &val)
                         {
                             std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
                         });
                     }
                     else
                     {
-                        orders.find(resting_id, [&](const MapValue &val)
+                        orders.find(resting_id, [=, this, &on_fill](const MapValue &val)
                         {
                             std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
                         });
@@ -311,20 +279,20 @@ public:
                 return false;
         }();
 
-        auto emit_fill = [&]<bool FullyFilled>(PriceT best_p, OrderIdT resting_id, QtyT fill_qty)
+        auto emit_fill = [this, &on_fill]<bool FullyFilled>(PriceT best_p, OrderIdT resting_id, QtyT fill_qty)
         {
             if constexpr (pass_meta)
             {
                 if constexpr (FullyFilled)
                 {
-                    orders.erase(resting_id, [&](MapValue &&val)
+                    orders.erase(resting_id, [best_p, resting_id, fill_qty, &on_fill](const MapValue &val)
                     {
                         std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
                     });
                 }
                 else
                 {
-                    orders.find(resting_id, [&](const MapValue &val)
+                    orders.find(resting_id, [best_p, resting_id, fill_qty, &on_fill](const MapValue &val)
                     {
                         std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
                     });
@@ -511,9 +479,9 @@ public:
                     }
 
                     uint64_t tie_quota = dust - gt_cnt;
-                    q.for_each_chunk(chunks, [&](uint32_t c, auto &chunk)
+                    q.for_each_chunk(chunks, [this, best_p, thresh, &tie_quota, &apply_dust](uint32_t c, auto &chunk)
                     {
-                        chunk.for_each([&](uint32_t slot, OrderIdT resting_id, QtyT resting_qty)
+                        chunk.for_each([this, c, &chunk, best_p, thresh, &tie_quota, &apply_dust](uint32_t slot, OrderIdT resting_id, QtyT resting_qty)
                         {
                             if (resting_qty > thresh)
                             {
@@ -535,6 +503,49 @@ public:
         });
 
         return qty;
+    }
+
+    void try_compact(uint32_t chunk_idx)
+    {
+        auto &chunk = chunks[chunk_idx];
+        auto update_handle = [this](uint32_t target_chunk)
+        {
+            return [=, this](OrderIdT id, uint32_t new_slot)
+            {
+                orders.modify(id, [=](MapValue &val)
+                {
+                    std::get<0>(val) = pack_handle(target_chunk, new_slot);
+                });
+            };
+        };
+
+        uint32_t prev_idx = chunk.prev;
+        uint32_t next_idx = chunk.next;
+
+        if (prev_idx != ChunkType::INVALID_IDX &&
+            next_idx != ChunkType::INVALID_IDX &&
+            chunks[prev_idx].orders.count() <= ChunkType::COMPACT_LANES)
+        {
+            auto &prev_chunk = chunks[prev_idx];
+            prev_chunk.template merge_from<0>(chunk, update_handle(prev_idx));
+            prev_chunk.next = next_idx;
+            chunks[next_idx].prev = prev_idx;
+            chunks.deallocate(chunk_idx);
+            return;
+        }
+
+        chunk.template compact<0>(update_handle(chunk_idx));
+
+        if (next_idx != ChunkType::INVALID_IDX &&
+            chunks[next_idx].next != ChunkType::INVALID_IDX &&
+            chunks[next_idx].orders.count() <= ChunkType::COMPACT_LANES)
+        {
+            auto &next_chunk = chunks[next_idx];
+            chunk.template merge_from<0>(next_chunk, update_handle(chunk_idx));
+            chunk.next = next_chunk.next;
+            chunks[next_chunk.next].prev = chunk_idx;
+            chunks.deallocate(next_idx);
+        }
     }
     
     auto submit_bid(OrderIdT order_id, PriceT limit_price, QtyT qty, auto &&on_fill, auto &&...meta)

@@ -90,6 +90,7 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
 {
     using Tr = RegTraits<ElemT>;
     using Raw = typename Tr::RawT;
+    using MaskT = typename Tr::MaskT;
     static constexpr uint32_t LANES = 64 / sizeof(ElemT);
     static constexpr uint32_t NUM_REGS = align_up(CAPACITY, LANES) / LANES;
 
@@ -110,6 +111,12 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
     {
         [[assume(idx < CAPACITY)]];
         regs[idx / LANES] = Tr::set_lane(regs[idx / LANES], idx % LANES, to_bits(val));
+    }
+
+    void set(uint32_t idx, __m512i vbcast) noexcept
+    {
+        [[assume(idx < CAPACITY)]];
+        regs[idx / LANES] = Tr::set_lane(regs[idx / LANES], idx % LANES, vbcast);
     }
 
     void insert(uint32_t pos, uint32_t count, ElemT val) noexcept
@@ -209,6 +216,7 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
         return self.template column<Col>().get(idx);
     }
 
+    static constexpr size_t capacity() { return CAPACITY; }
     constexpr void clear() { active_mask = 0; }
     constexpr bool is_empty() const { return active_mask == 0; }
     constexpr uint32_t count() const { return std::popcount(active_mask); }
@@ -239,13 +247,11 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
         active_mask &= ~mask;
     }
 
-
     uint64_t lowest_n_mask(uint32_t n) const
     {
         [[assume(n > 0 && n <= 64)]];
         return _pdep_u64(_bzhi_u64(UINT64_MAX, n), active_mask);
     }
-
 
     template <size_t Col = 0, typename KeyT = ElemTs...[Col], typename Compare>
         requires FastSimdElem<ElemTs... [Col]>
@@ -267,7 +273,7 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
         for (uint32_t r = 0; r < N_REGS; ++r, valid_all >>= LANES) 
         {
             auto reg = col.regs[r];
-            auto m_bound = [&]() -> MaskT
+            auto m_bound = [=]() -> MaskT
             {
                 if constexpr (comp(ElemT{0}, ElemT{1})) 
                 {
@@ -279,7 +285,7 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
                 }
             }();
 
-            if (m_bound) 
+            if (m_bound) [[likely]]
             {
                 auto eq = Tr::cmpeq(valid_all, vtarget, reg);        
                 uint32_t pos = r * LANES + std::countr_zero(m_bound);
@@ -298,16 +304,18 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
     void insert(uint32_t pos, Args &&...vals)
     {
         [[assume(pos < CAPACITY)]];
+        constexpr uint64_t FULL_MASK = (CAPACITY == 64) ? ~0ULL : ((1ULL << CAPACITY) - 1);
         uint64_t bit = 1ULL << pos;
-        uint32_t end_idx = 63u - std::countl_zero((active_mask << 1) | bit);
+        uint32_t end_idx = 63u - std::countl_zero(((active_mask << 1) | bit) & FULL_MASK);
         [[assume(end_idx < CAPACITY)]];
 
         template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
         {
             column<I>().insert(pos, end_idx, std::forward<Args...[I]>(vals...[I]));
         }
-        active_mask = _pdep_u64(active_mask, ~bit) | bit;
+        active_mask = (_pdep_u64(active_mask, ~bit) | bit) & FULL_MASK;
     }
+
 
     template <size_t Col = 0, std::invocable<ElemTs... [Col] &> Fn>
     void update(uint32_t slot, Fn &&fn)
@@ -393,7 +401,7 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
                     if (batch_mask == 0)
                         continue;
 
-                    auto compress_col = [&]<size_t Col>() -> __m512i
+                    auto compress_col = [=, &self]<size_t Col>() -> __m512i
                     {
                         using ElemT = ElemTs...[Col];
                         using Tr    = RegTraits<ElemT>;
@@ -404,7 +412,7 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
                         return Tr::compress(col_mask, self.template column<Col>().regs[reg_idx]);
                     };
 
-                    bool keep_going = [&](auto ...v_cols) -> bool
+                    bool keep_going = [=, &fn](auto ...v_cols) -> bool
                     {
                         for (uint32_t bit : BitRange{batch_mask})
                         {
@@ -634,14 +642,14 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
 
         dst.scatter_lanes(count, vidx32, slot_bits, Overloaded
         {
-            [&]<size_t DstCol>(std::true_type, uint32_t lane_mask) -> __m512i
+            [=, &self]<size_t DstCol>(std::true_type, uint32_t lane_mask) -> __m512i
             {
                 constexpr size_t SrcCol = col_map[DstCol];
                 using ElemT             = ElemTs...[SrcCol];
                 const auto *src_ptr     = static_cast<const std::byte *>(static_cast<const void *>(self.template column<SrcCol>().regs)) + src_offset * sizeof(ElemT);
                 return RegTraits<ElemT>::loadu(lane_mask, src_ptr);
             },
-            [&]<size_t DstCol>(uint32_t i)
+            [=, &self]<size_t DstCol>(uint32_t i)
             {
                 return std::move(self.template column<col_map[DstCol]>().get(src_offset + i));
             }

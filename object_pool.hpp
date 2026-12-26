@@ -291,8 +291,9 @@ struct CacheLineMask
         return lane * 64u + std::countr_zero(w);
     }
 
-    std::pair<uint32_t, bool> allocate_bit_unchecked() noexcept
+    auto allocate_bit() noexcept
     {
+        struct Result { uint32_t bit; bool last; };
         uint8_t avail = avail_lanes();
         [[assume(avail != 0)]];
 
@@ -301,11 +302,10 @@ struct CacheLineMask
         uint64_t w = Tr::get_lane(reg, lane);
         [[assume(w != 0ULL)]];
 
-        uint32_t bit     = std::countr_zero(w);
-        uint64_t updated = w & ~(1ULL << bit);
-        reg = Tr::set_lane(reg, lane, updated);
+        uint32_t bit = std::countr_zero(w);
+        reg = Tr::set_lane(reg, lane, _mm512_andnot_si512(Tr::set(1ULL << bit), reg));
 
-        return {lane * 64u + bit, (updated == 0ULL) && std::has_single_bit(avail)};
+        return Result{lane * 64u + bit, ((w & (w - 1ULL)) == 0ULL) && std::has_single_bit(avail)};
     }
 
     void clear_bit(uint32_t bit) noexcept
@@ -313,9 +313,7 @@ struct CacheLineMask
         [[assume(bit < 512u)]];
         uint32_t lane = bit / 64u;
         uint32_t sub  = bit % 64u;
-        uint64_t w    = Tr::get_lane(reg, lane);
-        [[assume(((w >> sub) & 1ULL) == 1ULL)]];
-        reg = Tr::set_lane(reg, lane, w & ~(1ULL << sub));
+        reg = Tr::set_lane(reg, lane, _mm512_andnot_si512(Tr::set(1ULL << sub), reg));
     }
 
     bool free_bit(uint32_t bit) noexcept
@@ -323,10 +321,8 @@ struct CacheLineMask
         [[assume(bit < 512u)]];
         uint32_t lane = bit / 64u;
         uint32_t sub  = bit % 64u;
-        uint64_t w    = Tr::get_lane(reg, lane);
-        [[assume(((w >> sub) & 1ULL) == 0ULL)]];
-        bool was_full = (w == 0ULL) && is_full();
-        reg = Tr::set_lane(reg, lane, w | (1ULL << sub));
+        bool was_full = is_full();
+        reg = Tr::set_lane(reg, lane, _mm512_or_si512(reg, Tr::set(1ULL << sub)));
         return was_full;
     }
 
@@ -335,8 +331,7 @@ struct CacheLineMask
         [[assume(bit < 512u)]];
         uint32_t lane = bit / 64u;
         uint32_t sub  = bit % 64u;
-        uint64_t w    = Tr::get_lane(reg, lane);
-        reg = Tr::set_lane(reg, lane, w | (1ULL << sub));
+        reg = Tr::set_lane(reg, lane, _mm512_or_si512(reg, Tr::set(1ULL << sub)));
     }
 
     size_t free_count() const noexcept
@@ -471,10 +466,17 @@ struct Slab
         requires std::constructible_from<T, Args...>
     [[nodiscard]] uint32_t allocate(Args &&...args)
     {
-        uint32_t line = tier2.first_avail();
+        uint32_t line = [&]() noexcept -> uint32_t
+        {
+            if constexpr (TIER1_LINES <= 64uz)
+                return static_cast<uint32_t>(std::countr_zero(CacheLineMask::Tr::lane0(tier2.reg)));
+            else
+                return tier2.first_avail();
+        }();
+
         if (line < TIER1_LINES) [[likely]]
         {
-            auto [sub, line_full] = tier1[line].allocate_bit_unchecked();
+            auto [sub, line_full] = tier1[line].allocate_bit();
             [[assume(sub < 512u)]];
 
             if (line_full) [[unlikely]]

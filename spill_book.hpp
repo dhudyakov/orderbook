@@ -39,7 +39,7 @@ template <
     typename Pool::value_type::price_type TICK_SIZE,
     typename Compare>
     requires (TICK_SIZE >= 1 &&
-              (TICK_SIZE << 6) < (1ULL << 52) &&
+              (uint64_t(TICK_SIZE) << 6) <= std::min<uint64_t>((1ULL << 52) - 1, std::numeric_limits<typename Pool::value_type::price_type>::max()) &&
               Pool::max_size() >= 1 &&
               Pool::max_size() <= (1uz << 20))
 class SpillBook
@@ -55,8 +55,12 @@ public:
     static constexpr uint32_t BATCH_LANES = std::min(PTr::LANES, DTr::LANES);
 
 private:
-    static constexpr uint32_t IDX_BITS = 20;
-    static constexpr uint64_t IDX_MASK = (1ULL << IDX_BITS) - 1;
+    using HeapKey = uint64_t;
+    static constexpr uint32_t IDX_BITS      = 20;
+    static constexpr uint32_t KEY_BITS      = sizeof(HeapKey) * 8;
+    static constexpr HeapKey  IDX_MASK      = (HeapKey{1} << IDX_BITS) - 1;
+    static constexpr HeapKey  MAX_BUCKET_ID = (HeapKey{1} << (KEY_BITS - IDX_BITS)) - 1;
+
     static constexpr Compare comp{};
 
     static inline const auto SLOT_OFFSETS = []() 
@@ -80,6 +84,8 @@ private:
         return arr;
     }();
 
+    static constexpr PriceT MAX_SLOT = static_cast<PriceT>(SLOT_OFFSETS.capacity() - 1);
+
     static constexpr PriceT bucket_base(PriceT bucket_id) 
     {
         PriceT base = bucket_id * (TICK_SIZE << 6);
@@ -89,56 +95,45 @@ private:
             return base + 63 * TICK_SIZE;
     }
 
-    static constexpr std::pair<PriceT, uint32_t> get_bucket(PriceT price)
+    static constexpr std::pair<PriceT, uint32_t> get_bucket(PriceT price) noexcept
     {
-        if constexpr (TICK_SIZE > 1)
-            [[assume(price % TICK_SIZE == 0)]];
-        PriceT bucket_id = price / (TICK_SIZE << 6);
-        uint32_t slot = [&]()
-        {
-            PriceT base = bucket_base(bucket_id);
-            PriceT diff = [&]
-            {
-                if constexpr (comp(0, 1))
-                    return price - base;
-                if constexpr (comp(1, 0))
-                    return base - price;
-            }();
-            if constexpr (TICK_SIZE == 1)
-                return diff;
-            else
-                return diff / TICK_SIZE;
-        }();
-        [[assume(slot < 64)]];
-        return {bucket_id, slot};
+        constexpr PriceT BUCKET_SPAN = TICK_SIZE << 6;
+        PriceT bucket_id = price / BUCKET_SPAN;
+        uint32_t s = static_cast<uint32_t>((price % BUCKET_SPAN) / TICK_SIZE);
+        [[assume(s <= MAX_SLOT)]];
+
+        if constexpr (comp(0, 1))
+            return {bucket_id, s};
+        if constexpr (comp(1, 0))
+            return {bucket_id, static_cast<uint32_t>(MAX_SLOT) - s};
     }
+
 
     using HashMap = SimdBucketHashMap<PriceT, uint32_t, Pool::max_size() * 2,
         std::bit_cast<PriceT>(static_cast<RawKeyOf<PriceT>>(~0ULL)),
         std::bit_cast<PriceT>(static_cast<RawKeyOf<PriceT>>(~1ULL)) >;
 
     Pool &pool;
-    BlockHeap<uint64_t, Pool::max_size(), Compare> heap;
+    BlockHeap<HeapKey, Pool::max_size(), Compare> heap;
     HashMap map;
 
-    static constexpr uint64_t pack(PriceT bucket_id, uint32_t idx) 
+    static constexpr HeapKey pack(PriceT bucket_id, uint32_t idx) 
     {
         [[assume(idx < Pool::max_size())]];
-        [[assume((static_cast<uint64_t>(bucket_id) >> (64 - IDX_BITS)) == 0)]];
-        return (static_cast<uint64_t>(bucket_id) << IDX_BITS) | (idx & IDX_MASK);
+        [[assume((static_cast<HeapKey>(bucket_id) >> (KEY_BITS - IDX_BITS)) == 0)]];
+        return (static_cast<HeapKey>(bucket_id) << IDX_BITS) | (idx & IDX_MASK);
     }
 
-    static constexpr uint32_t unpack_idx(uint64_t entry) 
+    static constexpr uint32_t unpack_idx(HeapKey entry) 
     {
         uint32_t idx = static_cast<uint32_t>(entry & IDX_MASK);
         [[assume(idx < Pool::max_size())]];
         return idx;
     }
 
-
     auto on_move() 
     {
-        return [this](uint64_t entry, uint16_t pos) 
+        return [this](HeapKey entry, uint16_t pos) 
         {
             pool[unpack_idx(entry)].heap_pos = pos;
         };
@@ -162,7 +157,7 @@ public:
         [[assume(!heap.empty())]];
         uint32_t idx = unpack_idx(heap.peek());
         [[assume(pool[idx].levels.active_mask != 0)]];
-        return [&](uint32_t slot)
+        return [=, this](uint32_t slot)
         {
             auto base = bucket_base(pool[idx].bucket_id);
             if constexpr (comp(0, 1))
@@ -176,33 +171,46 @@ public:
         }(std::countr_zero(pool[idx].levels.active_mask));
     }
 
+    void clear() noexcept
+    {
+        while (!heap.empty())
+        {
+            uint32_t idx = unpack_idx(heap.pop([](auto, auto) noexcept {}));
+            map.erase(pool[idx].bucket_id);
+            pool.deallocate(idx);
+        }
+    }
 
     void add_level(PriceT price, auto &&data) 
     {
         auto [bucket_id, slot] = get_bucket(price);
+        if (bucket_id > MAX_BUCKET_ID) [[unlikely]]
+            return;
 
-        uint32_t idx = map.insert(bucket_id, [&]() 
+        auto idx = map.insert(bucket_id, [=, this]() -> std::optional<uint32_t>
         {
+            if (pool.full()) [[unlikely]]
+                return std::nullopt;
+
             uint32_t i = pool.allocate(bucket_id);
             heap.push(pack(bucket_id, i), on_move());
             return i;
         });
+        if (!idx) [[unlikely]]
+            return;
 
-        pool[idx].levels.set(slot, std::forward<decltype(data)>(data));
+        pool[*idx].levels.set(slot, std::forward<decltype(data)>(data));
     }
 
-    
     template <std::invocable<LevelData &> Fn>
-    void update_level(PriceT price, Fn &&fn) 
+    void update_level(PriceT price, Fn &&fn)
     {
         auto [bucket_id, slot] = get_bucket(price);
 
-        map.find(bucket_id, [&](uint32_t idx)
+        map.find(bucket_id, [=, this, &fn](uint32_t idx)
         {
             auto &levels = pool[idx].levels;
-            if (!levels.contains(slot))
-                return;
-
+            [[assume(levels.contains(slot))]];
             levels.template update<0>(slot, std::forward<Fn>(fn));
         });
     }
@@ -211,85 +219,132 @@ public:
     void insert_or_update_level(PriceT price, Fn &&fn)
     {
         auto [bucket_id, slot] = get_bucket(price);
+        if (bucket_id > MAX_BUCKET_ID) [[unlikely]]
+            return;
 
-        uint32_t idx = map.insert(bucket_id, [&]() 
+        auto idx = map.insert(bucket_id, [=, this]() -> std::optional<uint32_t>
         {
+            if (pool.full()) [[unlikely]]
+                return std::nullopt;
+
             uint32_t i = pool.allocate(bucket_id);
             heap.push(pack(bucket_id, i), on_move());
             return i;
         });
-        
-        auto &levels = pool[idx].levels;
-        if (!levels.contains(slot)) 
+        if (!idx) [[unlikely]]
+            return;
+
+        auto &levels = pool[*idx].levels;
+        if (!levels.contains(slot))
         {
-            levels.set(slot, LevelData{});         
+            LevelData val{};
+            std::forward<Fn>(fn)(val);
+            levels.set(slot, val);
         }
-        levels.template update<0>(slot, std::forward<Fn>(fn));
+        else
+        {
+            levels.template update<0>(slot, std::forward<Fn>(fn));
+        }
     }
 
     void remove_level(PriceT price) 
     {
         auto [bucket_id, slot] = get_bucket(price);
 
-        map.find(bucket_id, [&](uint32_t idx)
+        map.erase(bucket_id, [=, this](uint32_t idx) -> bool
         {
             auto &bucket = pool[idx];
             auto &levels = bucket.levels;
-            if (!levels.contains(slot))
-                return;
+            [[assume(levels.contains(slot))]];
 
             levels.erase(slot);
             if (levels.is_empty())
             {
-                [[assume(bucket.heap_pos < Pool::max_size())]];
                 heap.remove(bucket.heap_pos, on_move());
-                map.erase(bucket_id);
                 pool.deallocate(idx);
+                return true;
             }
+            return false;
         });
     }
 
     template <typename SrcArray>
-    [[gnu::noinline]]
     void push_front(PriceT price, SrcArray &src, uint32_t src_offset, uint32_t count) 
     {
         [[assume(count > 0 && count <= BATCH_LANES)]];
-        if constexpr (TICK_SIZE > 1)
-            [[assume(price % TICK_SIZE == 0)]];
 
-        auto bucket_id = price / (TICK_SIZE << 6);
-        uint32_t idx = map.insert(bucket_id, [&]() 
+        auto bucket_id = get_bucket(price).first;
+        if (bucket_id > MAX_BUCKET_ID) [[unlikely]]
+            return;
+
+        PriceT base = bucket_base(bucket_id);
+        PriceT tail_p = src.template get<0>(src_offset + count - 1);
+        PriceT tail_diff = comp(0, 1) ? (tail_p - base) : (base - tail_p);
+        constexpr PriceT MAX_DIFF = static_cast<PriceT>(MAX_SLOT * TICK_SIZE);
+        if (tail_diff > MAX_DIFF) [[unlikely]]
+            return;
+
+        auto idx = map.insert(bucket_id, [=, this]() -> std::optional<uint32_t>
         {
+            if (pool.full()) [[unlikely]]
+                return std::nullopt;
             uint32_t i = pool.allocate(bucket_id);
             heap.push(pack(bucket_id, i), on_move());
             return i;
         });
+        if (!idx) [[unlikely]]
+            return;
 
         auto pmask = _bzhi_u32(UINT32_MAX, count);
-        auto vdiff = [&]
+        auto vdiff = [=, &src]
         {
             const auto *bytes = reinterpret_cast<const std::byte *>(src.template column<0>().regs) + src_offset * sizeof(PriceT);
             auto vprices = PTr::loadu(pmask, bytes);
-            auto vbase = PTr::set(bucket_base(bucket_id));
+            auto vbase = PTr::set(base);
 
             if constexpr (comp(0, 1))
-            {
                 return PTr::sub(vprices, vbase);
-            }
             if constexpr (comp(1, 0))
-            {
                 return PTr::sub(vbase, vprices);
-            }
         }();
-        auto vslots = [&]
+        auto vslots = [=]
         {
             if constexpr (TICK_SIZE == 1)
                 return vdiff;
+            else if constexpr (std::has_single_bit(TICK_SIZE))
+                return PTr::srli(vdiff, std::countr_zero(TICK_SIZE));
             else
-                return PTr::div(vdiff, std::cw<TICK_SIZE>);
+            {
+                using Ops64 = Avx512Ops<8>;
+                const __m512i vmagic = Ops64::set(((1ULL << 52) + TICK_SIZE - 1) / TICK_SIZE);
+                const __m512i vzero  = Ops64::zero();
+                if constexpr (sizeof(PriceT) == 8)
+                    return Ops64::madd52hi(vzero, vdiff, vmagic);
+                if constexpr (sizeof(PriceT) == 4)
+                {
+                    __m512i veven = Ops64::bit_and(vdiff, Ops64::set(0xFFFFFFFFULL));
+                    __m512i vodd  = Ops64::srli(vdiff, 32);
+                    __m512i qeven = Ops64::madd52hi(vzero, veven, vmagic);
+                    __m512i qodd  = Ops64::slli(Ops64::madd52hi(vzero, vodd, vmagic), 32);
+                    return Ops64::bit_or(qeven, qodd);
+                }
+            }
         }();
-
-        src.template scatter_to<1>(pool[idx].levels, src_offset, count, to_vidx32(vslots, pmask), PTr::slots_to_bitmask(vslots, pmask));
+        auto bitmask = [=]
+        {
+            auto ones = PTr::set(1);
+            if constexpr (sizeof(PriceT) == 8)
+            {
+                return PTr::reduce_or(PTr::sllv(pmask, ones, vslots));
+            }
+            if constexpr (sizeof(PriceT) == 4)
+            {    
+                uint64_t lo = PTr::reduce_or(PTr::sllv(pmask, ones, vslots));
+                uint64_t hi = PTr::reduce_or(PTr::sllv(pmask, ones, PTr::sub(vslots, PTr::set(32))));
+                return  lo | (hi << 32);             
+            }
+        }();
+        src.template scatter_to<1>(pool[*idx].levels, src_offset, count, to_vidx32(vslots, pmask), bitmask);
     }
 
 
@@ -297,7 +352,7 @@ public:
     template <typename DstLoc, uint32_t DstCap>
     uint32_t pop_front(BasicMaskedArray<DstLoc, DstCap, PriceT, LevelData> &dst, uint32_t dst_offset, uint32_t needed)
     {
-        if (heap.empty())
+        if (heap.empty()) [[unlikely]]
             return 0;
 
         [[assume(needed > 0)]];
@@ -317,7 +372,7 @@ public:
             {
                 if constexpr (Col == 0)
                 {                    
-                    auto voff = [&]() -> __m512i
+                    auto voff = [=]() -> __m512i
                     {
                         auto vslots = PTr::cvtepu8(vslots_u8);
                         if constexpr (TICK_SIZE == 1)

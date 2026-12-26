@@ -81,16 +81,16 @@ void test_cache_line_mask()
     assert(m.free_count() == 4uz);
     assert(m.first_avail() == 0u);
 
-    auto [b0, full0] = m.allocate_bit_unchecked();
+    auto [b0, full0] = m.allocate_bit();
     assert(b0 == 0u && !full0);
 
-    auto [b1, full1] = m.allocate_bit_unchecked();
+    auto [b1, full1] = m.allocate_bit();
     assert(b1 == 63u && !full1);
 
-    auto [b2, full2] = m.allocate_bit_unchecked();
+    auto [b2, full2] = m.allocate_bit();
     assert(b2 == 64u && !full2);
 
-    auto [b3, full3] = m.allocate_bit_unchecked();
+    auto [b3, full3] = m.allocate_bit();
     assert(b3 == 511u && full3);
 
     assert(m.is_full());
