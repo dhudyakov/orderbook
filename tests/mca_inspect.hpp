@@ -119,6 +119,45 @@ bool inspect_hashmap_erase(InspectHashMap &m, uint64_t key) noexcept
     return m.erase(key);
 }
 
+using InspectHashMap32        = SimdBucketHashMap<uint32_t, uint64_t, 65536, UINT32_MAX>;
+
+[[gnu::noinline, gnu::flatten, gnu::used]]
+uint64_t inspect_hashmap32_find(const InspectHashMap32 &m, uint32_t key) noexcept
+{
+    uint64_t out = 0;
+    m.find(key, [&](uint64_t v) noexcept { out = v; });
+    return out;
+}
+
+
+[[gnu::noinline, gnu::flatten, gnu::used]]
+uint32_t inspect_hashmap32_insert(InspectHashMap32 &m, uint32_t key, uint32_t val) noexcept
+{
+    return m.insert(key, val);
+}
+
+[[gnu::noinline, gnu::flatten, gnu::used]]
+bool inspect_hashmap32_erase(InspectHashMap32 &m, uint32_t key) noexcept
+{
+    return m.erase(key);
+}
+
+struct NonSimdVal { uint64_t a, b; };
+
+using InspectHashMapNonSimdVal = SimdBucketHashMap<uint32_t, NonSimdVal, 65536, UINT32_MAX>;
+
+[[gnu::noinline, gnu::flatten, gnu::used]]
+NonSimdVal inspect_hashmap_nonsimd_insert(InspectHashMapNonSimdVal &m, uint32_t key, NonSimdVal val) noexcept
+{
+    return m.insert(key, val);
+}
+
+[[gnu::noinline, gnu::flatten, gnu::used]]
+bool inspect_hashmap_nonsimd_erase(InspectHashMapNonSimdVal &m, uint32_t key) noexcept
+{
+    return m.erase(key);
+}
+
 using InspectSlab = Slab<int, uint64_t, 65536>;
 
 [[gnu::noinline, gnu::flatten, gnu::used]]

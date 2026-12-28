@@ -426,6 +426,7 @@ public:
             }
             else
             {
+                [[assume(end - pos < BLOCK_LANES)]];
                 for (uint32_t i = end; i > pos; --i)
                     arr[b + i] = std::move(arr[b + i - 1u]);
                 arr[b + pos] = std::move(fill);
@@ -554,9 +555,10 @@ public:
             }
             else
             {
-                for (uint32_t i = pos + 1u; i < end; ++i)
-                    arr[b + i - 1u] = std::move(arr[b + i]);
-                arr[b + end - 1u] = std::move(fill);
+                [[assume(end - pos - 1 < BLOCK_LANES)]];
+                for (uint32_t i = pos + 1; i < end; ++i)
+                    arr[b + i - 1] = std::move(arr[b + i]);
+                arr[b + end - 1] = std::move(fill);
             }
             return evicted;
         };

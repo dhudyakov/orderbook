@@ -130,12 +130,12 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
         auto cur = regs[last_reg];
         for (uint32_t r = last_reg; r > target_reg; --r)
         {
-            auto prev = regs[r - 1];
+            auto prev = regs[r - 1u];
             regs[r] = Tr::alignr_right1(cur, prev);
             cur = prev;
         }
 
-        uint32_t lane  = pos % LANES;
+        uint32_t lane    = pos % LANES;
         regs[target_reg] = Tr::set_lane(
             Tr::alignr_right1(cur, UINT64_MAX << (lane + 1u), cur),
             lane,
@@ -154,10 +154,10 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
         auto cur = regs[target_reg];
         for (uint32_t r = target_reg; r < last_reg; ++r)
         {
-            auto next = regs[r + 1];
+            auto next = regs[r + 1u];
             regs[r] = Tr::alignr_left1(cur, mask, next);
-            cur = next;
-            mask = UINT64_MAX;
+            cur          = next;
+            mask         = UINT64_MAX;
         }
         regs[last_reg] = Tr::alignr_left1(cur, mask, Tr::set(to_bits(fill)));
     }

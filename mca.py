@@ -69,16 +69,8 @@ def run_mca(label: str, sub_str: str, mask: int = 0):
         if jm:
             target = int(jm.group(1), 16)
             if target in addr_to_idx:
-                t_idx = addr_to_idx[target]
-                if t_idx > i:
-                    i = t_idx
-                    continue
-                take = (mask >> bit) & 1
-                trace.append(f"b{bit}:jmp({'T' if take else 'F'})")
-                bit += 1
-                if take:
-                    i = t_idx
-                    continue
+                i = addr_to_idx[target]
+                continue
             break
         cm = JCC_RE.match(ins)
         if cm:
@@ -277,14 +269,35 @@ def run_l3_match_mca():
     run_mca("L3Meta::submit_bid_prorata (4 orders, dust == 0)",  "inspect_l3_meta_submit_bid_prorata(", 0x5555b777000)
 
 def run_hashmap_mca():
-    # --- SimdBucketHashMap<uint64_t, uint64_t, 65536> ---
-    run_mca("SimdBucketHashMap::find (1-group hit)",                 "inspect_hashmap_find(",   0x2)
-    run_mca("SimdBucketHashMap::find (2-group hit, 1 collision)",    "inspect_hashmap_find(",   0x18)
-    run_mca("SimdBucketHashMap::find (1-group miss)",                "inspect_hashmap_find(",   0x4)
-    run_mca("SimdBucketHashMap::insert (1-group clean empty)",       "inspect_hashmap_insert(", 0x8)
-    run_mca("SimdBucketHashMap::insert (2-group + tombstone reuse)", "inspect_hashmap_insert(", 0xd0)
-    run_mca("SimdBucketHashMap::erase (1-group hit)",                "inspect_hashmap_erase(",  0x2)
-    run_mca("SimdBucketHashMap::erase (2-group hit, 1 collision)",   "inspect_hashmap_erase(",  0x18)
+    # --- SimdBucketHashMap<uint64_t, uint64_t, 65536> (1-reg key, 1-reg val) ---
+    run_mca("HashMap<u64,u64>::find (1-group hit)",                 "inspect_hashmap_find(",     0x2)
+    run_mca("HashMap<u64,u64>::find (2-group hit, 1 collision)",    "inspect_hashmap_find(",     0x10)
+    run_mca("HashMap<u64,u64>::find (1-group empty miss)",          "inspect_hashmap_find(",     0x4)
+    run_mca("HashMap<u64,u64>::find (2-group probe_dist miss)",     "inspect_hashmap_find(",     0xc0)
+
+    run_mca("HashMap<u64,u64>::insert (1-group clean empty)",       "inspect_hashmap_insert(",   0xc)
+    run_mca("HashMap<u64,u64>::insert (2-group clean empty)",       "inspect_hashmap_insert(",   0xc4)
+    run_mca("HashMap<u64,u64>::insert (1-block intra-shift)",       "inspect_hashmap_insert(",   0x604)
+    run_mca("HashMap<u64,u64>::insert (2-block cross-shift)",       "inspect_hashmap_insert(",   0x3204)
+
+    run_mca("HashMap<u64,u64>::erase (2-group probe_dist miss)",    "inspect_hashmap_erase(",    0x8a)
+    run_mca("HashMap<u64,u64>::erase (1-block intra-shift)",        "inspect_hashmap_erase(",    0x0)
+    run_mca("HashMap<u64,u64>::erase (2-block cross-shift)",        "inspect_hashmap_erase(",    0x18)
+
+    # --- SimdBucketHashMap<uint32_t, uint64_t, 65536> (1-reg u32 key, 2-reg u64 val) ---
+    run_mca("HashMap<u32,u64>::find (1-group hit)",                 "inspect_hashmap32_find(",   0x2)
+    run_mca("HashMap<u32,u64>::find (2-group hit, 1 collision)",    "inspect_hashmap32_find(",   0x10)
+    run_mca("HashMap<u32,u64>::find (1-group empty miss)",          "inspect_hashmap32_find(",   0x4)
+    run_mca("HashMap<u32,u64>::find (2-group probe_dist miss)",     "inspect_hashmap32_find(",   0xc0)
+
+    run_mca("HashMap<u32,u64>::insert (1-group clean empty)",       "inspect_hashmap32_insert(", 0xc)
+    run_mca("HashMap<u32,u64>::insert (2-group clean empty)",       "inspect_hashmap32_insert(", 0xc4)
+    run_mca("HashMap<u32,u64>::insert (1-block intra-shift)",       "inspect_hashmap32_insert(", 0xa04)
+    run_mca("HashMap<u32,u64>::insert (2-block cross-shift)",       "inspect_hashmap32_insert(", 0x14004)
+
+    run_mca("HashMap<u32,u64>::erase (2-group probe_dist miss)",    "inspect_hashmap32_erase(",  0x10a)
+    run_mca("HashMap<u32,u64>::erase (1-block intra-shift)",        "inspect_hashmap32_erase(",  0x0)
+    run_mca("HashMap<u32,u64>::erase (2-block cross-shift)",        "inspect_hashmap32_erase(",  0x8)
 
 def run_slab_mca():
     # --- Slab<int, uint64_t, 65536> (SLOT_COUNT = 8160, 2-tier 512-bit CacheLineMask) ---
@@ -304,14 +317,14 @@ def run_heap_mca():
     run_mca("BlockHeap<u32>::pop (1-level 16-way sift_down)","inspect_heap32_pop(",        0x1d)
 
 
-run_top_mca()
-run_spill_mca()
-run_l2_mca()
-run_l3_mca()
-run_composite_mca()
-run_l3_match_mca()
+# run_top_mca()
+# run_spill_mca()
+# run_l2_mca()
+# run_l3_mca()
+# run_composite_mca()
+# run_l3_match_mca()
 run_hashmap_mca()
-run_slab_mca()
-run_heap_mca()
+# run_slab_mca()
+# run_heap_mca()
 
 

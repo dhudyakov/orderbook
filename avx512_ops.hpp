@@ -485,12 +485,12 @@ struct Avx512Ops<2>
         return _mm512_permutex2var_epi16(cur, idx, prev);
     }
 
-    static __m512i alignr_right1(__m512i src, MaskT k, __m512i cur) noexcept
+    static __m512i alignr_right1(__m512i cur, MaskT k, __m512i prev) noexcept
     {
         const __m512i idx = _mm512_set_epi16(
             30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15,
-            14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0, 31);
-        return _mm512_mask_permutexvar_epi16(src, k, idx, cur);
+            14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0, 63);
+        return _mm512_mask_permutex2var_epi16(cur, k, idx, prev);
     }
 
     static __m512i alignr_left1(__m512i cur, __m512i next) noexcept
@@ -645,14 +645,14 @@ struct Avx512Ops<1>
         return _mm512_permutex2var_epi8(cur, idx, prev);
     }
 
-    static __m512i alignr_right1(__m512i src, MaskT k, __m512i cur) noexcept
+    static __m512i alignr_right1(__m512i cur, MaskT k, __m512i prev) noexcept
     {
         const __m512i idx = _mm512_set_epi8(
             62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47,
             46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31,
             30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15,
-            14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0, 63);
-        return _mm512_mask_permutexvar_epi8(src, k, idx, cur);
+            14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0, 127);
+        return _mm512_mask_permutex2var_epi8(cur, k, idx, prev);
     }
 
     static __m512i alignr_left1(__m512i cur, __m512i next) noexcept

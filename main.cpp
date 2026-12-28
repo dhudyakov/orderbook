@@ -22,6 +22,7 @@ int main()
 {
     test_slab();
     test_block_heap();
+    // test_hash_group_simd();
     test_hash_map();
     test_masked_array();
     test_spill_book();
