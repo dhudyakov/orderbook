@@ -19,7 +19,6 @@ template <
     std::unsigned_integral QtyT,
     typename OrderMeta,
     OrderIdT EMPTY_ORDER_ID,
-    OrderIdT TOMBSTONE_ORDER_ID,
     size_t MIN_LEVELS,
     size_t MAX_LEVELS,
     size_t MAX_ORDERS>
@@ -31,7 +30,11 @@ template <
 class Level3BookBuilder
 {
 public:
-    using MapValue = std::conditional_t<std::is_void_v<OrderMeta>, std::tuple<uint32_t>, std::tuple<uint32_t, OrderMeta>>;
+    using MapValue = std::conditional_t<
+        std::is_void_v<OrderMeta>,
+        PackedStruct<uint32_t>,
+        PackedStruct<uint32_t, OrderMeta>>;
+
 
     static constexpr size_t MAX_CHUNKS = align_up(MAX_ORDERS, 64uz) / 64uz + MAX_LEVELS;
 
@@ -40,7 +43,7 @@ public:
     using BidBook   = Book<LevelPool, TICK_SIZE, MIN_LEVELS, std::greater<>>;
     using Orders    = ChunkPool<MAX_CHUNKS, 64, OrderIdT, QtyT>;
     using ChunkType = typename Orders::value_type;
-    using OrderMap  = SimdBucketHashMap<OrderIdT, MapValue, Orders::max_size() * ChunkType::max_size() * 2, EMPTY_ORDER_ID, TOMBSTONE_ORDER_ID>;
+    using OrderMap  = SimdBucketHashMap<OrderIdT, MapValue, Orders::max_size() * ChunkType::max_size() * 2, EMPTY_ORDER_ID>;
 
 
 private:
@@ -58,6 +61,27 @@ private:
     static constexpr std::pair<uint32_t, uint32_t> unpack_handle(uint32_t handle) noexcept
     {
         return {handle / ChunkType::max_size(), handle % ChunkType::max_size()};
+    }
+
+    template <typename BookT>
+    void add_order(BookT &book, OrderIdT order_id, PriceT price, QtyT qty, auto &&...meta)
+    {
+        orders.insert(order_id, [=, this, &book, &meta...]() -> std::optional<MapValue>
+        {
+            auto handle = append_order(book, price, order_id, qty);
+            if (!handle) [[unlikely]]
+                return std::nullopt;
+            return MapValue{*handle, std::forward<decltype(meta)>(meta)...};
+        });
+    }
+
+    template <typename BookT>
+    void cancel_order(BookT &book, OrderIdT order_id, PriceT price)
+    {
+        orders.erase(order_id, [=, this, &book](const MapValue &val)
+        {
+            remove_order(book, price, get<0>(val));
+        });
     }
 
     template <typename BookT>
@@ -103,7 +127,7 @@ private:
     {
         orders.erase(order_id, [=, this, &book, &new_meta...](MapValue &val) -> bool
         {
-            uint32_t handle = std::get<0>(val);
+            uint32_t handle = get<0>(val);
             if (old_price == new_price)
             {
                 auto [c, slot] = unpack_handle(handle);
@@ -135,37 +159,25 @@ public:
 
     void on_bid_add(OrderIdT order_id, PriceT price, QtyT qty, auto &&...meta)
     {
-        orders.insert(order_id, [=, this, &meta...]() -> std::optional<MapValue>
-        {
-            auto handle = append_order(bids, price, order_id, qty);
-            if (!handle) [[unlikely]]
-                return std::nullopt;
-            return MapValue{*handle, std::forward<decltype(meta)>(meta)...};
-        });
+        add_order(bids, order_id, price, qty, std::forward<decltype(meta)>(meta)...);
     }
 
     void on_ask_add(OrderIdT order_id, PriceT price, QtyT qty, auto &&...meta)
     {
-        orders.insert(order_id, [=, this, &meta...]() -> std::optional<MapValue>
-        {
-            auto handle = append_order(asks, price, order_id, qty);
-            if (!handle) [[unlikely]]
-                return std::nullopt;
-            return MapValue{*handle, std::forward<decltype(meta)>(meta)...};
-        });
+        add_order(asks, order_id, price, qty, std::forward<decltype(meta)>(meta)...);
     }
 
     void on_modify(OrderIdT order_id, auto &&fn)
     {
         orders.modify(order_id, [&](MapValue &val)
         {
-            auto [c, slot] = unpack_handle(std::get<0>(val));
+            auto [c, slot] = unpack_handle(get<0>(val));
             auto &chunk = chunks[c];
             QtyT qty = chunk.template get<1>(slot);
-            std::apply([&](uint32_t &, auto &...meta)
+            [&]<size_t... Is>(std::index_sequence<Is...>)
             {
-                std::forward<decltype(fn)>(fn)(qty, meta...);
-            }, val);
+                std::forward<decltype(fn)>(fn)(qty, get<Is + 1>(val)...);
+            }(std::make_index_sequence<MapValue::size() - 1>{});
             chunk.template set<1>(slot, qty);
         });
     }
@@ -182,25 +194,19 @@ public:
 
     void on_bid_cancel(OrderIdT order_id, PriceT price)
     {
-        orders.erase(order_id, [=, this](const MapValue &val)
-        {
-            remove_order(bids, price, std::get<0>(val));
-        });
+        cancel_order(bids, order_id, price);
     }
 
     void on_ask_cancel(OrderIdT order_id, PriceT price)
     {
-        orders.erase(order_id, [=, this](const MapValue &val)
-        {
-            remove_order(asks, price, std::get<0>(val));
-        });
+        cancel_order(asks, order_id, price);
     }
 
     void for_each_order(const Level3Queue &q, auto &&fn) const
     {
         constexpr bool pass_meta = []() consteval 
         {
-            if constexpr (std::tuple_size_v<MapValue> > 1)
+            if constexpr (MapValue::size() > 1)
                 return std::invocable<decltype(fn), const OrderIdT &, const QtyT &, const OrderMeta &>;
             else
                 return false;
@@ -212,7 +218,7 @@ public:
             {
                 orders.find(id_val, [=, &fn](const MapValue &val)
                 {
-                    std::forward<decltype(fn)>(fn)(id_val, q_val, std::get<1>(val));
+                    std::forward<decltype(fn)>(fn)(id_val, q_val, get<1>(val));
                 });
             }
             else
@@ -227,7 +233,7 @@ public:
         [[assume(qty > 0)]];
         constexpr bool pass_meta = []() consteval 
         {
-            if constexpr (std::tuple_size_v<MapValue> > 1)
+            if constexpr (MapValue::size() > 1)
                 return std::invocable<decltype(on_fill), PriceT, OrderIdT, QtyT, const OrderMeta &>;
             else
                 return false;
@@ -243,14 +249,14 @@ public:
                     {
                         orders.erase(resting_id, [=, this, &on_fill](const MapValue &val)
                         {
-                            std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
+                            std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, get<1>(val));
                         });
                     }
                     else
                     {
                         orders.find(resting_id, [=, this, &on_fill](const MapValue &val)
                         {
-                            std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
+                            std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, get<1>(val));
                         });
                     }
                 }
@@ -273,7 +279,7 @@ public:
 
         constexpr bool pass_meta = []() consteval
         {
-            if constexpr (std::tuple_size_v<MapValue> > 1)
+            if constexpr (MapValue::size() > 1)
                 return std::invocable<decltype(on_fill), PriceT, OrderIdT, QtyT, const OrderMeta &>;
             else
                 return false;
@@ -287,14 +293,14 @@ public:
                 {
                     orders.erase(resting_id, [best_p, resting_id, fill_qty, &on_fill](const MapValue &val)
                     {
-                        std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
+                        std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, get<1>(val));
                     });
                 }
                 else
                 {
                     orders.find(resting_id, [best_p, resting_id, fill_qty, &on_fill](const MapValue &val)
                     {
-                        std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, std::get<1>(val));
+                        std::forward<decltype(on_fill)>(on_fill)(best_p, resting_id, fill_qty, get<1>(val));
                     });
                 }
             }
@@ -514,7 +520,7 @@ public:
             {
                 orders.modify(id, [=](MapValue &val)
                 {
-                    std::get<0>(val) = pack_handle(target_chunk, new_slot);
+                    get<0>(val) = pack_handle(target_chunk, new_slot);
                 });
             };
         };

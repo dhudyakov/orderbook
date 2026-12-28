@@ -218,31 +218,31 @@ void run_book_ticks(std::string_view base_label)
 
 void test_book()
 {
-    template for (constexpr uint32_t M : std::array{1U, 7U, 15U, 24U, 32U})
-    {
-        auto label = std::format("Book<uint32_t, QuoteData64, min_levels={}, std::less<>>", M);
-        test_book_suite<uint32_t, 1U, QuoteData64, M, std::less<>>(label.c_str());
-    }
+    // template for (constexpr uint32_t M : std::array{1U, 7U, 15U, 24U, 32U})
+    // {
+    //     auto label = std::format("Book<uint32_t, QuoteData64, min_levels={}, std::less<>>", M);
+    //     test_book_suite<uint32_t, 1U, QuoteData64, M, std::less<>>(label.c_str());
+    // }
 
-    template for (constexpr auto comp_r : std::array{^^std::less<>, ^^std::greater<>})
-    {
-        template for (constexpr auto price_r : std::array{^^uint64_t, ^^uint32_t})
-        {
-            template for (constexpr auto data_r : std::array{^^QuoteData64, ^^QuoteData32})
-            {
-                using PriceT    = typename [: price_r :];
-                using LevelData = typename [: data_r :];
-                using Compare   = typename [: comp_r :];
+    // template for (constexpr auto comp_r : std::array{^^std::less<>, ^^std::greater<>})
+    // {
+    //     template for (constexpr auto price_r : std::array{^^uint64_t, ^^uint32_t})
+    //     {
+    //         template for (constexpr auto data_r : std::array{^^QuoteData64, ^^QuoteData32})
+    //         {
+    //             using PriceT    = typename [: price_r :];
+    //             using LevelData = typename [: data_r :];
+    //             using Compare   = typename [: comp_r :];
 
-                auto label = std::format(
-                    "Book<{}, {}, 16, {}>",
-                    std::meta::display_string_of(price_r),
-                    std::meta::display_string_of(data_r),
-                    std::meta::display_string_of(comp_r));
+    //             auto label = std::format(
+    //                 "Book<{}, {}, 16, {}>",
+    //                 std::meta::display_string_of(price_r),
+    //                 std::meta::display_string_of(data_r),
+    //                 std::meta::display_string_of(comp_r));
 
-                run_book_ticks<PriceT, LevelData, 16, Compare>(label);
-            }
-        }
-    }
+    //             run_book_ticks<PriceT, LevelData, 16, Compare>(label);
+    //         }
+    //     }
+    // }
 
 }

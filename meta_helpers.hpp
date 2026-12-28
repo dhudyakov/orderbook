@@ -24,10 +24,52 @@ concept is_template = decltype(Overloaded
 }(std::declval<T>()))::value;
 
 
-template <std::unsigned_integral T>
-constexpr T align_up(T value, T alignment) noexcept
+template <typename T>
+concept RegisterValue =
+    std::is_trivially_copyable_v<std::remove_cvref_t<T>> &&
+    std::is_trivially_destructible_v<std::remove_cvref_t<T>> &&
+    (sizeof(std::remove_cvref_t<T>) <= 16);
+
+template <typename T, typename... Args>
+    requires std::constructible_from<T, Args...>
+constexpr auto return_value(Args &&...args) noexcept(std::is_nothrow_constructible_v<T, Args...>)
 {
+    if constexpr (RegisterValue<T>)
+    {
+        return [v=T(std::forward<Args>(args)...)]() noexcept -> T { return v; };
+    }
+    else
+    {
+        return [&]() -> T { return T(std::forward<Args>(args)...); };
+    }
+}
+
+template <std::unsigned_integral T>
+inline constexpr T align_up(T value, T alignment) noexcept
+{
+    [[assume(std::has_single_bit(alignment))]];
     return (value + alignment - 1) & ~(alignment - 1);
+}
+
+template <std::unsigned_integral T>
+inline constexpr T align_down(T value, T alignment) noexcept
+{
+    [[assume(std::has_single_bit(alignment))]];
+    return value & ~(alignment - 1);
+}
+
+template <std::unsigned_integral T>
+inline constexpr static std::pair<T, T> div_rem(T value, std::type_identity_t<T> divisor) noexcept
+{
+    [[assume(std::has_single_bit(divisor))]];
+    return {value / divisor, value % divisor};
+}
+
+template <std::unsigned_integral T>
+inline constexpr static std::pair<T, T> align_split(T value, std::type_identity_t<T> alignment) noexcept
+{
+    [[assume(std::has_single_bit(alignment))]];
+    return {align_down(value, alignment), value % alignment};
 }
 
 consteval std::string member_name(unsigned idx)
@@ -61,7 +103,10 @@ struct StructTuple
 };
 
 template <typename... Ts>
-struct PackedStruct : StructTuple<Ts...>::Type {};
+struct PackedStruct : StructTuple<Ts...>::Type 
+{
+    static constexpr size_t size() noexcept { return sizeof...(Ts); }
+};
 
 template <size_t I, typename Self>
     requires (I < std::meta::nonstatic_data_members_of(
@@ -90,6 +135,7 @@ constexpr auto &&get(Self &&s) noexcept
     }();
     return get<IDX>(std::forward<Self>(s));
 }
+
 
 template <typename OnMatch>
 consteval std::meta::info map_template_args(std::meta::info info, OnMatch &&on_match)
@@ -121,3 +167,14 @@ consteval std::optional<ptrdiff_t> field_offset(std::meta::info container, std::
 
     return std::nullopt;
 }
+
+consteval std::meta::info find_member(std::meta::info type, std::string_view name)
+{
+    for (auto m : std::meta::members_of(type, std::meta::access_context::unchecked()))
+    {
+        if (std::meta::has_identifier(m) && std::meta::identifier_of(m) == name)
+            return m;
+    }
+    throw "member not found";
+}
+

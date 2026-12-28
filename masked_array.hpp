@@ -2,6 +2,7 @@
 
 #include <bit>
 #include <utility>
+#include <memory>
 #include <ranges>
 #include <iterator>
 #include <algorithm>
@@ -74,14 +75,14 @@ struct MaskedColumn
         elems[pos] = std::forward<decltype(val)>(val);
     }
 
-    void remove(uint32_t pos, uint32_t count)
+    void remove(uint32_t pos, uint32_t count, auto&& fill)
     {
         [[assume(pos < count && count <= CAPACITY)]];
         for (uint32_t i = pos + 1; i < count; ++i)
         {
             elems[i - 1] = std::move(elems[i]);
         }
-        elems[count - 1] = ElemT{};
+        elems[count - 1] = std::forward<decltype(fill)>(fill);
     }
 };
 
@@ -123,37 +124,42 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
     {
         [[assume(pos <= count && count < CAPACITY)]];
         uint32_t target_reg = pos / LANES;
-        uint32_t last_reg = count / LANES;
+        uint32_t last_reg   = count / LANES;
         [[assume(target_reg <= last_reg && last_reg < NUM_REGS)]];
 
+        auto cur = regs[last_reg];
         for (uint32_t r = last_reg; r > target_reg; --r)
         {
-            regs[r] = Tr::alignr_right1(regs[r], regs[r - 1]);
+            auto prev = regs[r - 1];
+            regs[r] = Tr::alignr_right1(cur, prev);
+            cur = prev;
         }
 
-        uint32_t lane = pos % LANES;
-
+        uint32_t lane  = pos % LANES;
         regs[target_reg] = Tr::set_lane(
-            Tr::alignr_right1(regs[target_reg], UINT64_MAX << (lane + 1), regs[target_reg]),
+            Tr::alignr_right1(cur, UINT64_MAX << (lane + 1u), cur),
             lane,
             to_bits(val));
     }
 
-    void remove(uint32_t pos, uint32_t count) noexcept
+    void remove(uint32_t pos, uint32_t count, ElemT fill = {}) noexcept
     {
         [[assume(pos < count && count <= CAPACITY)]];
         uint32_t target_reg = pos / LANES;
-        uint32_t last_reg = (count - 1) / LANES;
+        uint32_t last_reg   = (count - 1u) / LANES;
         [[assume(target_reg <= last_reg && last_reg < NUM_REGS)]];
 
         uint32_t lane = pos % LANES;
         uint64_t mask = UINT64_MAX << lane;
+        auto cur = regs[target_reg];
         for (uint32_t r = target_reg; r < last_reg; ++r)
         {
-            regs[r] = Tr::alignr_left1(regs[r], mask, regs[r + 1]);
+            auto next = regs[r + 1];
+            regs[r] = Tr::alignr_left1(cur, mask, next);
+            cur = next;
             mask = UINT64_MAX;
         }
-        regs[last_reg] = Tr::alignr_left1(regs[last_reg], mask, Tr::zero());
+        regs[last_reg] = Tr::alignr_left1(cur, mask, Tr::set(to_bits(fill)));
     }
 };
 
@@ -342,7 +348,7 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
 
         template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
         {
-            column<I>().remove(pos, count);
+            column<I>().remove(pos, count, ElemTs...[I]{});
         }
         active_mask = _pext_u64(active_mask, ~bit);
     }
@@ -397,7 +403,7 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
                 for (uint32_t b = 0; b < NUM_BATCHES; ++b)
                 {
                     uint32_t base = b * MAX_BATCH_LANES;
-                    uint64_t batch_mask = (self.active_mask >> base) & ((1ULL << MAX_BATCH_LANES) - 1);
+                    uint64_t batch_mask = _bzhi_u64(self.active_mask >> base, MAX_BATCH_LANES);
                     if (batch_mask == 0)
                         continue;
 
@@ -499,8 +505,8 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
     }
 
     template <size_t... SrcCols, typename DstLoc, uint32_t DstCap, ColumnElem... DstTs>
-        requires ((sizeof...(SrcCols) == 0 && sizeof...(ElemTs) == sizeof...(DstTs)) ||
-                  sizeof...(SrcCols) == sizeof...(DstTs))
+        requires ((sizeof...(SrcCols) == 0 && (std::same_as<ElemTs, DstTs> && ...)) ||
+                  (sizeof...(SrcCols) == sizeof...(DstTs) && (std::same_as<ElemTs...[SrcCols], DstTs> && ...)))
     uint64_t gather_to(this auto &&self, BasicMaskedArray<DstLoc, DstCap, DstTs...> &dst, uint32_t dst_offset, uint64_t take_mask)
     {
         [[assume(take_mask != 0)]];
@@ -621,8 +627,8 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
     }
 
     template <size_t... SrcCols, typename DstLoc, uint32_t DstCap, ColumnElem... DstTs>
-        requires ((sizeof...(SrcCols) == 0 && sizeof...(ElemTs) == sizeof...(DstTs)) ||
-                  sizeof...(SrcCols) == sizeof...(DstTs))
+        requires ((sizeof...(SrcCols) == 0 && (std::same_as<ElemTs, DstTs> && ...)) ||
+                  (sizeof...(SrcCols) == sizeof...(DstTs) && (std::same_as<ElemTs...[SrcCols], DstTs> && ...)))
     void scatter_to(this auto &&self, BasicMaskedArray<DstLoc, DstCap, DstTs...> &dst, uint32_t src_offset, uint32_t count, __m512i vidx32, uint64_t slot_bits)
     {
         [[assume(static_cast<const void *>(&self) != static_cast<const void *>(&dst))]];

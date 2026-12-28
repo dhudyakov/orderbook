@@ -159,13 +159,15 @@ private:
             });
         }
 
-        auto cmplt(uint64_t valid, const ChunkVecs &end) const noexcept
+        uint64_t cmplt(uint64_t valid, const ChunkVecs &end) const noexcept
         {
-            return build<std::array<MaskT, CHUNKS>>([=, this, &end]<uint32_t c>() noexcept
+            uint64_t res = 0;
+            template for (constexpr uint32_t c : std::views::iota(0U, CHUNKS))
             {
                 auto mask = static_cast<MaskT>(valid >> (c * W));
-                return static_cast<MaskT>(IdxTr::cmplt(mask, v[c], end[c]));
-            });
+                res |= (uint64_t{IdxTr::cmplt(mask, v[c], end[c])} << (c * W));
+            }
+            return res;
         }
     };
 
@@ -502,29 +504,18 @@ public:
 
         auto active = vprice_idx.cmplt(ALL_VENUES_MASK, vprice_end);
 
-        auto vprices = ChunkVecs<PriceT>::build([&]<uint32_t c>() noexcept
+        auto vprices = ChunkVecs<PriceT>::build([&]<uint32_t pc>() noexcept
         {
-            return reload_prices.template operator()<c>(vworst, active[c], vprice_idx[c]);
+            return reload_prices.template operator()<pc>(vworst, _bextr_u64(active, pc * P_LANES, P_LANES), vprice_idx[pc]);
         });
-
-        uint64_t init_active_mask = 0;
-        template for (constexpr uint32_t pc : std::views::iota(0U, P_CHUNKS))
-            init_active_mask |= (uint64_t{active[pc]} << (pc * P_LANES));
 
         auto vqtys = ChunkVecs<QtyT>::build([&]<uint32_t qc>() noexcept
         {
-            return reload_qtys(QTr::zero(), static_cast<QMaskT>(init_active_mask >> (qc * Q_LANES)), vqty_idx[qc]);
+            return reload_qtys(QTr::zero(), _bextr_u64(active, qc * Q_LANES, Q_LANES), vqty_idx[qc]);
         });
 
-        for (uint32_t level = start_level; ; ++level)
+        for (uint32_t level = start_level; active != 0; ++level)
         {
-            PMaskT any_active = 0;
-            template for (constexpr uint32_t c : std::views::iota(0U, P_CHUNKS))
-                any_active |= active[c];
-
-            if (!any_active)
-                break;
-
             auto vbest = vprices[0];
             template for (constexpr uint32_t c : std::views::iota(1U, P_CHUNKS))
                 vbest = comp(0, 1) ? PTr::min(vbest, vprices[c]) : PTr::max(vbest, vprices[c]);
@@ -537,32 +528,34 @@ public:
 
             template for (constexpr uint32_t pc : std::views::iota(0U, P_CHUNKS))
             {
-                PMaskT win = PTr::cmpeq(active[pc], vprices[pc], vbest_bcast);
+                PMaskT win = PTr::cmpeq(_bextr_u64(active, pc * P_LANES, P_LANES), vprices[pc], vbest_bcast);
                 venue_mask |= (uint64_t{win} << (pc * P_LANES));
             }
 
             template for (constexpr uint32_t qc : std::views::iota(0U, Q_CHUNKS))
             {
-                QMaskT win = static_cast<QMaskT>(venue_mask >> (qc * Q_LANES)); 
+                QMaskT win = _bextr_u64(venue_mask, qc * Q_LANES, Q_LANES);
                 vqty_acc = [&]() noexcept
                 {
+                    using Ops64 = Avx512Ops<8>;
                     if constexpr (sizeof(QtyT) == 8)
                     {
-                        return _mm512_add_epi64(vqty_acc, _mm512_maskz_cvtepu32_epi64(win, _mm512_castsi512_si256(vqtys[qc])));
+                        return Ops64::add(vqty_acc, Ops64::cvtepu32(win, vqtys[qc]));
                     }
                     if constexpr (sizeof(QtyT) == 4)
                     {
-                        auto q = _mm512_maskz_mov_epi32(win, vqtys[qc]);
-                        auto even = _mm512_and_si512(q, _mm512_set1_epi64(0xFFFFFFFFULL));
-                        auto odd = _mm512_srli_epi64(q, 32);
-                        return _mm512_add_epi64(vqty_acc, _mm512_add_epi64(even, odd));
+                        
+                        auto q      = _mm512_maskz_mov_epi32(win, vqtys[qc]);
+                        auto even   = Ops64::srli(Ops64::slli(q, 32), 32);
+                        auto odd    = Ops64::srli(q, 32);
+                        return Ops64::add(vqty_acc, Ops64::add(even, odd));
                     }
                 }();
             }
 
             auto vtotal_qty = [=]() noexcept -> __m512i
             {
-                auto vsum   = RegTraits<uint64_t>::vreduce_add(vqty_acc);
+                auto vsum = RegTraits<uint64_t>::vreduce_add(vqty_acc);
                 if constexpr (sizeof(QtyT) == 8)
                 {
                     return _mm512_broadcastq_epi64(vsum);
@@ -579,24 +572,28 @@ public:
             if (level + 1 == MIN_LEVELS)
                 break;
 
-            // 2. Advance cursors & gather next prices/qtys for iterations 0..6 only
+            // 2. Advance cursors & gather next prices/qtys for iterations 0..MIN_LEVELS-2 only
             template for (constexpr uint32_t pc : std::views::iota(0U, P_CHUNKS))
             {
-                if (auto win = static_cast<PMaskT>(venue_mask >> (pc * P_LANES)); win) [[likely]]
+                if (PMaskT win = _bextr_u64(venue_mask, pc * P_LANES, P_LANES); win) [[likely]]
                 {
+                    constexpr uint32_t SHIFT = pc * P_LANES;
+                    PMaskT act_p   = _bextr_u64(active, SHIFT, P_LANES);
                     vprice_idx[pc] = IdxTr::add(vprice_idx[pc], win, vprice_idx[pc], vprice_stride[pc]);
-                    active[pc]     = static_cast<PMaskT>(IdxTr::cmplt(active[pc], vprice_idx[pc], vprice_end[pc]));
-                    vprices[pc]    = PTr::blend(win & ~active[pc], vprices[pc], vworst);
-                    vprices[pc]    = reload_prices.template operator()<pc>(vprices[pc], win & active[pc], vprice_idx[pc]);
+                    PMaskT next_act = IdxTr::cmplt(act_p, vprice_idx[pc], vprice_end[pc]);
+                    active &= ~(static_cast<uint64_t>(win & ~next_act) << SHIFT);
+                    vprices[pc]    = PTr::blend(win & ~next_act, vprices[pc], vworst);
+                    vprices[pc]    = reload_prices.template operator()<pc>(vprices[pc], win & next_act, vprice_idx[pc]);
                 }
             }
 
             template for (constexpr uint32_t qc : std::views::iota(0U, Q_CHUNKS))
             {
-                if (auto win = static_cast<QMaskT>(venue_mask >> (qc * Q_LANES)); win) [[likely]]
+                if (QMaskT win = _bextr_u64(venue_mask, qc * Q_LANES, Q_LANES); win) [[likely]]
                 {
+                    QMaskT act_q = _bextr_u64(active, qc * Q_LANES, Q_LANES);
                     vqty_idx[qc] = IdxTr::add(vqty_idx[qc], win, vqty_idx[qc], vqty_stride);
-                    vqtys[qc]    = reload_qtys(vqtys[qc], win, vqty_idx[qc]);
+                    vqtys[qc]    = reload_qtys(vqtys[qc], win & act_q, vqty_idx[qc]);
                 }
             }
         }

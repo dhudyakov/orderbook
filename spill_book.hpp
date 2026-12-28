@@ -60,31 +60,10 @@ private:
     static constexpr uint32_t KEY_BITS      = sizeof(HeapKey) * 8;
     static constexpr HeapKey  IDX_MASK      = (HeapKey{1} << IDX_BITS) - 1;
     static constexpr HeapKey  MAX_BUCKET_ID = (HeapKey{1} << (KEY_BITS - IDX_BITS)) - 1;
+    static constexpr PriceT MAX_SLOT = static_cast<PriceT>(decltype(BucketT::levels)::capacity() - 1);
 
     static constexpr Compare comp{};
 
-    static inline const auto SLOT_OFFSETS = []() 
-    {
-        MaskedArray<64, PriceT> arr{};
-        for (PriceT i = 0; i < 64; ++i)
-        {
-            arr.template column<0>().set(i, [i]
-            {
-                if constexpr (comp(0, 1))
-                {
-                    return i * TICK_SIZE;
-                }
-                if constexpr (comp(1, 0))
-                {
-                    return -(i * TICK_SIZE);
-                }
-            }());
-        }
-        arr.active_mask = UINT64_MAX;
-        return arr;
-    }();
-
-    static constexpr PriceT MAX_SLOT = static_cast<PriceT>(SLOT_OFFSETS.capacity() - 1);
 
     static constexpr PriceT bucket_base(PriceT bucket_id) 
     {
@@ -110,8 +89,7 @@ private:
 
 
     using HashMap = SimdBucketHashMap<PriceT, uint32_t, Pool::max_size() * 2,
-        std::bit_cast<PriceT>(static_cast<RawKeyOf<PriceT>>(~0ULL)),
-        std::bit_cast<PriceT>(static_cast<RawKeyOf<PriceT>>(~1ULL)) >;
+        std::bit_cast<PriceT>(static_cast<RawKeyOf<PriceT>>(~0ULL))>;
 
     Pool &pool;
     BlockHeap<HeapKey, Pool::max_size(), Compare> heap;
@@ -133,7 +111,7 @@ private:
 
     auto on_move() 
     {
-        return [this](HeapKey entry, uint16_t pos) 
+        return [this](HeapKey entry, uint32_t  pos) 
         {
             pool[unpack_idx(entry)].heap_pos = pos;
         };
@@ -175,13 +153,15 @@ public:
     {
         while (!heap.empty())
         {
-            uint32_t idx = unpack_idx(heap.pop([](auto, auto) noexcept {}));
+            uint32_t idx = unpack_idx(heap.pop());
             map.erase(pool[idx].bucket_id);
             pool.deallocate(idx);
         }
     }
 
-    void add_level(PriceT price, auto &&data) 
+    template <std::invocable Fn>
+        requires std::convertible_to<std::invoke_result_t<Fn>, LevelData>
+    void add_level(PriceT price, Fn &&make_data)
     {
         auto [bucket_id, slot] = get_bucket(price);
         if (bucket_id > MAX_BUCKET_ID) [[unlikely]]
@@ -199,7 +179,14 @@ public:
         if (!idx) [[unlikely]]
             return;
 
-        pool[*idx].levels.set(slot, std::forward<decltype(data)>(data));
+        pool[*idx].levels.set(slot, std::invoke(std::forward<Fn>(make_data)));
+    }
+
+    template <typename... Args>
+        requires std::constructible_from<LevelData, Args...>
+    void add_level(PriceT price, Args &&...args)
+    {
+        add_level(price, return_value<LevelData>(std::forward<Args>(args)...));
     }
 
     template <std::invocable<LevelData &> Fn>
@@ -319,10 +306,12 @@ public:
                 const __m512i vmagic = Ops64::set(((1ULL << 52) + TICK_SIZE - 1) / TICK_SIZE);
                 const __m512i vzero  = Ops64::zero();
                 if constexpr (sizeof(PriceT) == 8)
+                {
                     return Ops64::madd52hi(vzero, vdiff, vmagic);
+                }
                 if constexpr (sizeof(PriceT) == 4)
                 {
-                    __m512i veven = Ops64::bit_and(vdiff, Ops64::set(0xFFFFFFFFULL));
+                    __m512i veven = Ops64::srli(Ops64::slli(vdiff, 32), 32);
                     __m512i vodd  = Ops64::srli(vdiff, 32);
                     __m512i qeven = Ops64::madd52hi(vzero, veven, vmagic);
                     __m512i qodd  = Ops64::slli(Ops64::madd52hi(vzero, vodd, vmagic), 32);

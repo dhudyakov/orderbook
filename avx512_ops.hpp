@@ -13,7 +13,7 @@ template <size_t ElemBytes>
 struct Avx512Ops;
 
 template <>
-struct Avx512Ops<8>
+struct Avx512Ops<8> 
 {
     using RawT = uint64_t;
     using MaskT = __mmask8;
@@ -53,6 +53,10 @@ struct Avx512Ops<8>
     static __m512i cvtepu8(__m512i vbytes) noexcept { return _mm512_cvtepu8_epi64(_mm512_castsi512_si128(vbytes)); }
     static __m512i cvtepu8(MaskT k, __m512i vbytes) noexcept { return _mm512_maskz_cvtepu8_epi64(k, _mm512_castsi512_si128(vbytes)); }
 
+    static __m512i cvtepu32(__m512i v) noexcept { return _mm512_cvtepu32_epi64(_mm512_castsi512_si256(v)); }
+    static __m512i cvtepu32(MaskT k, __m512i v) noexcept { return _mm512_maskz_cvtepu32_epi64(k, _mm512_castsi512_si256(v)); }
+    static __m512i cvtepu32(__m512i src, MaskT k, __m512i v) noexcept { return _mm512_mask_cvtepu32_epi64(src, k, _mm512_castsi512_si256(v)); }    
+    
     static __m512i min(__m512i a, __m512i b) noexcept { return _mm512_min_epu64(a, b); }
     static __m512i min(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_maskz_min_epu64(k, a, b); }
     static __m512i min(__m512i src, MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_min_epu64(src, k, a, b); }
@@ -117,7 +121,7 @@ struct Avx512Ops<8>
     static __m512i set_lane(__m512i v, uint32_t lane, __m512i vbcast) noexcept { return blend(_cvtu32_mask8(1U << lane), v, vbcast); }
 
     static __m512i alignr_right1(__m512i cur, __m512i prev) noexcept { return _mm512_alignr_epi64(cur, prev, 7); }
-    static __m512i alignr_right1(__m512i src, MaskT k, __m512i cur) noexcept { return _mm512_mask_alignr_epi64(src, k, cur, cur, 7); }
+    static __m512i alignr_right1(__m512i cur, MaskT k, __m512i prev) noexcept { return _mm512_mask_alignr_epi64(cur, k, cur, prev, 7); }
 
     static __m512i alignr_left1(__m512i cur, __m512i next) noexcept { return _mm512_alignr_epi64(next, cur, 1); }
     static __m512i alignr_left1(__m512i cur, MaskT k, __m512i next) noexcept { return _mm512_mask_alignr_epi64(cur, k, next, cur, 1); }
@@ -309,7 +313,7 @@ struct Avx512Ops<4>
     static __m512i set_lane(__m512i v, uint32_t lane, __m512i vbcast) noexcept { return blend(_cvtu32_mask16(1U << lane), v, vbcast); }
 
     static __m512i alignr_right1(__m512i cur, __m512i prev) noexcept { return _mm512_alignr_epi32(cur, prev, 15); }
-    static __m512i alignr_right1(__m512i src, MaskT k, __m512i cur) noexcept { return _mm512_mask_alignr_epi32(src, k, cur, cur, 15); }
+    static __m512i alignr_right1(__m512i cur, MaskT k, __m512i prev) noexcept { return _mm512_mask_alignr_epi32(cur, k, cur, prev, 15); }
 
     static __m512i alignr_left1(__m512i cur, __m512i next) noexcept { return _mm512_alignr_epi32(next, cur, 1); }
     static __m512i alignr_left1(__m512i cur, MaskT k, __m512i next) noexcept { return _mm512_mask_alignr_epi32(cur, k, next, cur, 1); }
@@ -439,6 +443,14 @@ struct Avx512Ops<2>
     static __m512i srlv(MaskT k, __m512i v, __m512i cnt) noexcept { return _mm512_maskz_srlv_epi16(k, v, cnt); }
     static __m512i srlv(__m512i src, MaskT k, __m512i v, __m512i cnt) noexcept { return _mm512_mask_srlv_epi16(src, k, v, cnt); }
 
+    static __m512i slli(__m512i v, unsigned int imm) noexcept { return _mm512_slli_epi16(v, imm); }
+    static __m512i slli(MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_maskz_slli_epi16(k, v, imm); }
+    static __m512i slli(__m512i src, MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_mask_slli_epi16(src, k, v, imm); }
+
+    static __m512i srli(__m512i v, unsigned int imm) noexcept { return _mm512_srli_epi16(v, imm); }
+    static __m512i srli(MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_maskz_srli_epi16(k, v, imm); }
+    static __m512i srli(__m512i src, MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_mask_srli_epi16(src, k, v, imm); }
+
     static MaskT cmpeq(__m512i a, __m512i b) noexcept { return _mm512_cmpeq_epu16_mask(a, b); }
     static MaskT cmpeq(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpeq_epu16_mask(k, a, b); }
 
@@ -464,6 +476,38 @@ struct Avx512Ops<2>
     static uint16_t get_lane(__m512i v, uint32_t lane) noexcept { return lane0(compress(_cvtu32_mask32(1U << lane), v)); }
 
     static __m512i set_lane(__m512i v, uint32_t lane, uint16_t val) noexcept { return set(v, _cvtu32_mask32(1U << lane), val); }
+    
+    static __m512i alignr_right1(__m512i cur, __m512i prev) noexcept
+    {
+        const __m512i idx = _mm512_set_epi16(
+            30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15,
+            14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0, 63);
+        return _mm512_permutex2var_epi16(cur, idx, prev);
+    }
+
+    static __m512i alignr_right1(__m512i src, MaskT k, __m512i cur) noexcept
+    {
+        const __m512i idx = _mm512_set_epi16(
+            30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15,
+            14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0, 31);
+        return _mm512_mask_permutexvar_epi16(src, k, idx, cur);
+    }
+
+    static __m512i alignr_left1(__m512i cur, __m512i next) noexcept
+    {
+        const __m512i idx = _mm512_set_epi16(
+            32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+            16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1);
+        return _mm512_permutex2var_epi16(cur, idx, next);
+    }
+
+    static __m512i alignr_left1(__m512i cur, MaskT k, __m512i next) noexcept
+    {
+        const __m512i idx = _mm512_set_epi16(
+             0, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+            16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1);
+        return _mm512_mask_permutexvar_epi16(cur, k, idx, next);
+    }
 
     static __m512i compress(MaskT k, __m512i v) noexcept { return _mm512_maskz_compress_epi16(k, v); }
     static __m512i compress(__m512i src, MaskT k, __m512i v) noexcept { return _mm512_mask_compress_epi16(src, k, v); }
@@ -484,6 +528,27 @@ struct Avx512Ops<2>
 
     static void storeu(void *addr, __m512i v) noexcept { _mm512_storeu_si512(addr, v); }
     static void storeu(void *addr, MaskT k, __m512i v) noexcept { _mm512_mask_storeu_epi16(addr, k, v); }
+
+    static __m512i vreduce_min(__m512i v) noexcept
+    {
+        __m256i m256 = _mm256_min_epu16(_mm512_castsi512_si256(v), _mm512_extracti32x8_epi32(v, 1));
+        __m128i m128 = _mm_min_epu16(_mm256_castsi256_si128(m256), _mm256_extracti32x4_epi32(m256, 1));
+        m128         = _mm_min_epu16(m128, _mm_bsrli_si128(m128, 8));
+        m128         = _mm_min_epu16(m128, _mm_bsrli_si128(m128, 4));
+        m128         = _mm_min_epu16(m128, _mm_bsrli_si128(m128, 2));
+        return _mm512_broadcastw_epi16(m128);
+    }
+
+    static __m512i vreduce_max(__m512i v) noexcept
+    {
+        __m256i m256 = _mm256_max_epu16(_mm512_castsi512_si256(v), _mm512_extracti32x8_epi32(v, 1));
+        __m128i m128 = _mm_max_epu16(_mm256_castsi256_si128(m256), _mm256_extracti32x4_epi32(m256, 1));
+        m128         = _mm_max_epu16(m128, _mm_bsrli_si128(m128, 8));
+        m128         = _mm_max_epu16(m128, _mm_bsrli_si128(m128, 4));
+        m128         = _mm_max_epu16(m128, _mm_bsrli_si128(m128, 2));
+        return _mm512_broadcastw_epi16(m128);
+    }
+
 };
 
 
@@ -536,6 +601,14 @@ struct Avx512Ops<1>
     static __m512i bit_or(__m512i a, __m512i b) noexcept { return _mm512_or_si512(a, b); }
     static __m512i bit_xor(__m512i a, __m512i b) noexcept { return _mm512_xor_si512(a, b); }
 
+    static __m512i slli(__m512i v, unsigned int imm) noexcept { return _mm512_slli_epi16(v, imm); }
+    static __m512i slli(MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_maskz_slli_epi16(k, v, imm); }
+    static __m512i slli(__m512i src, MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_mask_slli_epi16(src, k, v, imm); }
+
+    static __m512i srli(__m512i v, unsigned int imm) noexcept { return _mm512_srli_epi16(v, imm); }
+    static __m512i srli(MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_maskz_srli_epi16(k, v, imm); }
+    static __m512i srli(__m512i src, MaskT k, __m512i v, unsigned int imm) noexcept { return _mm512_mask_srli_epi16(src, k, v, imm); }
+
     static MaskT cmpeq(__m512i a, __m512i b) noexcept { return _mm512_cmpeq_epu8_mask(a, b); }
     static MaskT cmpeq(MaskT k, __m512i a, __m512i b) noexcept { return _mm512_mask_cmpeq_epu8_mask(k, a, b); }
 
@@ -561,6 +634,46 @@ struct Avx512Ops<1>
     static uint8_t get_lane(__m512i v, uint32_t lane) noexcept { return lane0(compress(_cvtu64_mask64(1ULL << lane), v)); }
 
     static __m512i set_lane(__m512i v, uint32_t lane, uint8_t val) noexcept { return set(v, _cvtu64_mask64(1ULL << lane), val); }
+
+    static __m512i alignr_right1(__m512i cur, __m512i prev) noexcept
+    {
+        const __m512i idx = _mm512_set_epi8(
+             62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47,
+             46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31,
+             30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15,
+             14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0, 127);
+        return _mm512_permutex2var_epi8(cur, idx, prev);
+    }
+
+    static __m512i alignr_right1(__m512i src, MaskT k, __m512i cur) noexcept
+    {
+        const __m512i idx = _mm512_set_epi8(
+            62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47,
+            46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31,
+            30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15,
+            14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0, 63);
+        return _mm512_mask_permutexvar_epi8(src, k, idx, cur);
+    }
+
+    static __m512i alignr_left1(__m512i cur, __m512i next) noexcept
+    {
+        const __m512i idx = _mm512_set_epi8(
+            64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49,
+            48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33,
+            32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+            16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1);
+        return _mm512_permutex2var_epi8(cur, idx, next);
+    }
+
+    static __m512i alignr_left1(__m512i cur, MaskT k, __m512i next) noexcept
+    {
+        const __m512i idx = _mm512_set_epi8(
+             0, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49,
+            48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33,
+            32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+            16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1);
+        return _mm512_mask_permutexvar_epi8(cur, k, idx, next);
+    }
     
     static __m512i compress(MaskT k, __m512i v) noexcept { return _mm512_maskz_compress_epi8(k, v); }
     static __m512i compress(__m512i src, MaskT k, __m512i v) noexcept { return _mm512_mask_compress_epi8(src, k, v); }
@@ -581,19 +694,45 @@ struct Avx512Ops<1>
 
     static void storeu(void *addr, __m512i v) noexcept { _mm512_storeu_si512(addr, v); }
     static void storeu(void *addr, MaskT k, __m512i v) noexcept { _mm512_mask_storeu_epi8(addr, k, v); }
+
+    static __m512i vreduce_min(__m512i v) noexcept
+    {
+        __m256i m256 = _mm256_min_epu8(_mm512_castsi512_si256(v), _mm512_extracti32x8_epi32(v, 1));
+        __m128i m128 = _mm_min_epu8(_mm256_castsi256_si128(m256), _mm256_extracti32x4_epi32(m256, 1));
+        m128         = _mm_min_epu8(m128, _mm_bsrli_si128(m128, 8));
+        m128         = _mm_min_epu8(m128, _mm_bsrli_si128(m128, 4));
+        m128         = _mm_min_epu8(m128, _mm_bsrli_si128(m128, 2));
+        m128         = _mm_min_epu8(m128, _mm_bsrli_si128(m128, 1));
+        return _mm512_broadcastb_epi8(m128);
+    }
+
+    static __m512i vreduce_max(__m512i v) noexcept
+    {
+        __m256i m256 = _mm256_max_epu8(_mm512_castsi512_si256(v), _mm512_extracti32x8_epi32(v, 1));
+        __m128i m128 = _mm_max_epu8(_mm256_castsi256_si128(m256), _mm256_extracti32x4_epi32(m256, 1));
+        m128         = _mm_max_epu8(m128, _mm_bsrli_si128(m128, 8));
+        m128         = _mm_max_epu8(m128, _mm_bsrli_si128(m128, 4));
+        m128         = _mm_max_epu8(m128, _mm_bsrli_si128(m128, 2));
+        m128         = _mm_max_epu8(m128, _mm_bsrli_si128(m128, 1));
+        return _mm512_broadcastb_epi8(m128);
+    }
+
 };
 
 
-template <RegElem T>
-using RegTraits = Avx512Ops<sizeof(T)>;
 
 template <typename T>
 concept IndexableKey = std::is_trivially_copyable_v<T> && std::has_single_bit(sizeof(T)) && sizeof(T) <= 8;
 
 template <IndexableKey T>
+using RegTraits = Avx512Ops<sizeof(T)>;
+
+
+template <IndexableKey T>
 using RawKeyOf = std::tuple_element_t<
     std::countr_zero(sizeof(T)),
     std::tuple<uint8_t, uint16_t, uint32_t, uint64_t>>;
+
 
 template <IndexableKey T>
 inline constexpr auto to_bits(T t)

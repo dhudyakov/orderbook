@@ -36,6 +36,7 @@ public:
 
 
     static_assert(TOP_CAPACITY <= 64, "Rounded MIN_LEVELS + one spill register cannot exceed 64 lanes");
+    static_assert(TOP_CAPACITY >= MAX_LANES && (TOP_CAPACITY % MAX_LANES) == 0);
 
 
     using Top   = BasicMaskedArray<TopLocator, TOP_CAPACITY, PriceT, LevelData>;
@@ -75,7 +76,7 @@ public:
             }
             if constexpr (comp(1, 0))
             {
-                PriceT hi = (bucket_id + 1) * (TICK_SIZE << 6) - TICK_SIZE;
+                PriceT hi = bucket_id * (TICK_SIZE << 6) + (63 * TICK_SIZE);
                 return PTr::cmple(~typename PTr::MaskT{0}, last_reg, PTr::set(hi));
             }
         }();
@@ -127,10 +128,12 @@ public:
         spill.clear();
     }
 
-    void insert(PriceT price, LevelData data)
+    template <typename... Args>
+        requires std::constructible_from<LevelData, Args...>
+    void insert(PriceT price, Args &&...args)
     {
         auto [pos, _] = top.find(price, comp);
-        insert_at(pos, price, data);
+        insert_at(pos, price, return_value<LevelData>(std::forward<Args>(args)...));
     }
 
     void update(PriceT price, std::invocable<LevelData &> auto &&fn)
@@ -185,7 +188,9 @@ public:
         return remove_at(pos, price);
     }
     
-    void insert_at(uint32_t level_idx, PriceT price, LevelData data)
+    template <std::invocable Fn>
+        requires std::convertible_to<std::invoke_result_t<Fn>, LevelData>
+    void insert_at(uint32_t level_idx, PriceT price, Fn &&make_data)
     {
         [[assume(has_dense_top())]];
 
@@ -195,18 +200,25 @@ public:
                 spill_tail();
             if (level_idx < top.count())
             {
-                top.insert(level_idx, price, data);
+                top.insert(level_idx, price, std::invoke(std::forward<Fn>(make_data)));
                 return;
             }
         }
         else if (level_idx == cnt && cnt < TOP_CAPACITY && (spill.empty() || comp(price, spill.best_price())))
         {
-            top.append(price, data);
+            top.append(price, std::invoke(std::forward<Fn>(make_data)));
             return;
         }
 
-        spill.add_level(price, data);
+        spill.add_level(price, std::forward<Fn>(make_data));
     }
+
+    template <typename... Args>
+        requires std::constructible_from<LevelData, Args...>
+    void insert_at(uint32_t level_idx, PriceT price, Args &&...args)
+    {
+        insert_at(level_idx, price, return_value<LevelData>(std::forward<Args>(args)...));
+    }    
 
     void update_at(uint32_t level_idx, PriceT price, std::invocable<LevelData &> auto &&fn)
     {

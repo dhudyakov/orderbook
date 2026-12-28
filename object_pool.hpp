@@ -432,10 +432,9 @@ struct Slab
     using header_type = HeaderT;
     using value_type  = T;
 
-    static constexpr size_t max_size() noexcept
-    {
-        return SLOT_COUNT;
-    }
+    static constexpr size_t capacity() noexcept { return SLOT_COUNT; }
+    static constexpr size_t max_size() noexcept { return SLOT_COUNT; }
+
 
     size_t size() const noexcept
     {
@@ -447,9 +446,22 @@ struct Slab
     }
 
     bool empty() const noexcept
-    { 
-        return size() == 0uz;
+    {
+        constexpr size_t full_lines = SLOT_COUNT / 512uz;
+        for (size_t line = 0uz; line < full_lines; ++line)
+        {
+            if (tier1[line].free_count() != 512uz)
+                return false;
+        }
+        constexpr size_t rem_slots = SLOT_COUNT % 512uz;
+        if constexpr (rem_slots != 0uz)
+        {
+            if (tier1[TIER1_LINES - 1uz].free_count() != rem_slots)
+                return false;
+        }
+        return true;
     }
+
 
     bool full() const noexcept
     {

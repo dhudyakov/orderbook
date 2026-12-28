@@ -97,7 +97,7 @@ void inspect_merged8_remove(MergedTop8 &top, uint32_t pos) noexcept
 }
 
 
-using InspectHashMap = SimdBucketHashMap<uint64_t, uint64_t, 65536, UINT64_MAX, UINT64_MAX - 1>;
+using InspectHashMap = SimdBucketHashMap<uint64_t, uint64_t, 65536, UINT64_MAX>;
 
 [[gnu::noinline, gnu::flatten, gnu::used]]
 uint64_t inspect_hashmap_find(const InspectHashMap &m, uint64_t key) noexcept
@@ -304,7 +304,6 @@ using InspectL3Book = Level3BookBuilder<
     uint32_t,
     void,
     UINT64_MAX,
-    UINT64_MAX - 1,
     16, 
     4096, 
     65536>;
@@ -324,7 +323,6 @@ using InspectL3MetaBook = Level3BookBuilder<
     uint32_t,
     InspectOrderMeta,
     UINT64_MAX,
-    UINT64_MAX - 1,
     16, 
     4096, 
     65536>;

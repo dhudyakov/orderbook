@@ -4,7 +4,6 @@
 #include <functional>
 #include <utility>
 #include <bit>
-#include <simd>
 #include <span>
 #include "avx512_ops.hpp"
 
@@ -24,10 +23,10 @@ template <
 class BlockHeap
 {
     using RawKey = RawKeyOf<KeyT>;
-    using KeyVec = std::simd::vec<RawKey>;
-    
+    using Ops    = Avx512Ops<sizeof(RawKey)>;
+
     static constexpr Compare comp{};
-    static constexpr uint32_t B = KeyVec::size();
+    static constexpr uint32_t B        = Ops::LANES;
     static constexpr uint32_t ROOT_POS = B - 1;
     static constexpr uint32_t MAX_END_POS = ROOT_POS + MAX_ELEMS - 1;
 
@@ -110,36 +109,20 @@ class BlockHeap
             }
 
             [[assume(first_child + B <= MAX_ELEMS + (2 * B) && (first_child % B) == 0)]];
-            auto children = std::simd::unchecked_load<KeyVec>(
-                std::span<const RawKey, B>(reinterpret_cast<const RawKey *>(&heap[first_child]), B),
-                std::simd::flag_aligned);
-            
-            RawKey best_raw = [&]()  -> RawKey
+            __m512i vchild = Ops::load(&heap[first_child]);
+            __m512i vbest  = [&]() noexcept -> __m512i
             {
-                if constexpr (sizeof(RawKey) == 8 || sizeof(RawKey) == 4)
-                {
-                    using Ops = Avx512Ops<sizeof(RawKey)>;
-                    __m512i vchild = std::bit_cast<__m512i>(children);
-                    if constexpr (comp(0, 1))
-                        return Ops::reduce_min(vchild);
-                    if constexpr (comp(1, 0))
-                        return Ops::reduce_max(vchild);
-                }
+                if constexpr (comp(0, 1))
+                    return Ops::vreduce_min(vchild);
                 else
-                {
-                    if constexpr (comp(0, 1))
-                        return std::simd::reduce_min(children);
-                    if constexpr (comp(1, 0))
-                        return std::simd::reduce_max(children);
-                }
+                    return Ops::vreduce_max(vchild);
             }();
-            KeyT best_child = std::bit_cast<KeyT>(best_raw);
 
+            KeyT best_child = std::bit_cast<KeyT>(Ops::lane0(vbest));
             if (!is_better(best_child, entry))
                 break;
 
-
-            auto eq_mask = to_bits(children == KeyVec(best_raw));
+            auto eq_mask = Ops::cmpeq(vchild, vbest);
             [[assume(eq_mask != 0)]];
 
             heap[pos] = best_child;
@@ -166,6 +149,14 @@ public:
         return end_pos < ROOT_POS; 
     }
 
+    static constexpr uint32_t capacity() noexcept { return MAX_ELEMS; }
+
+    bool full() const noexcept 
+    { 
+        [[assume(is_valid_end())]]; 
+        return end_pos == MAX_END_POS; 
+    }
+
     uint32_t size() const  
     { 
         [[assume(is_valid_end())]]; 
@@ -187,10 +178,9 @@ public:
     static constexpr uint32_t root_pos() noexcept { return ROOT_POS; }
     static constexpr uint32_t branching_factor() noexcept { return B; }
 
-    void push(KeyT entry, std::invocable<KeyT, uint32_t> auto &&on_move) 
+    void push_front(KeyT entry)
     {
-        [[assume(is_valid_end() && end_pos < MAX_END_POS && is_valid_key(entry))]];
-        sift_up(++end_pos, entry, std::forward<decltype(on_move)>(on_move));
+        push_front(entry, [](KeyT, uint32_t) noexcept {});
     }
 
     void push_front(KeyT entry, std::invocable<KeyT, uint32_t> auto &&on_move) 
@@ -211,6 +201,11 @@ public:
         sift_up(++end_pos, old_root, std::forward<decltype(on_move)>(on_move));
     }
 
+    KeyT pop()
+    {
+        return pop([](KeyT, uint32_t) noexcept {});
+    }
+
     KeyT pop(std::invocable<KeyT, uint32_t> auto &&on_move) 
     {
         [[assume(!empty())]];
@@ -225,6 +220,22 @@ public:
         }
         on_move(best_entry, 0);
         return best_entry;
+    }
+
+    void push(KeyT entry)
+    {
+        push(entry, [](KeyT, uint32_t) noexcept {});
+    }
+
+    void push(KeyT entry, std::invocable<KeyT, uint32_t> auto &&on_move) 
+    {
+        [[assume(is_valid_end() && end_pos < MAX_END_POS && is_valid_key(entry))]];
+        sift_up(++end_pos, entry, std::forward<decltype(on_move)>(on_move));
+    }
+
+    void remove(uint32_t pos)
+    {
+        remove(pos, [](KeyT, uint32_t) noexcept {});
     }
 
     void remove(uint32_t pos, std::invocable<KeyT, uint32_t> auto &&on_move) 

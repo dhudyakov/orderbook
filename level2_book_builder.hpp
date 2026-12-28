@@ -55,7 +55,7 @@ public:
 
     void on_ask_insert(PriceT price, uint32_t qty, uint32_t order_count = 1)
     {
-        asks.insert(price, LevelData{qty, order_count});
+        asks.insert(price, qty, order_count);
     }
 
     void on_ask_update(PriceT price, uint32_t qty, uint32_t order_count = 1)
@@ -75,7 +75,7 @@ public:
 
     void on_bid_insert(PriceT price, uint32_t qty, uint32_t order_count = 1)
     {
-        bids.insert(price, LevelData{qty, order_count});
+        bids.insert(price, qty, order_count);
     }
 
     void on_bid_update(PriceT price, uint32_t qty, uint32_t order_count = 1)
@@ -92,7 +92,7 @@ public:
 
     void on_ask_insert_at(uint32_t level_idx, PriceT price, uint32_t qty, uint32_t order_count = 1)
     {
-        asks.insert_at(level_idx, price, LevelData{qty, order_count});
+        asks.insert_at(level_idx, price, qty, order_count);
     }
 
     void on_ask_update_at(uint32_t level_idx, PriceT price, uint32_t qty, uint32_t order_count = 1)
@@ -104,7 +104,7 @@ public:
 
     void on_bid_insert_at(uint32_t level_idx, PriceT price, uint32_t qty, uint32_t order_count = 1)
     {
-        bids.insert_at(level_idx, price, LevelData{qty, order_count});
+        bids.insert_at(level_idx, price, qty, order_count);
     }
 
     void on_bid_update_at(uint32_t level_idx, PriceT price, uint32_t qty, uint32_t order_count = 1)

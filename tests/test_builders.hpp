@@ -254,7 +254,6 @@ void test_level3_book_builder(const char *label)
         uint32_t,
         void,
         UINT64_MAX,
-        UINT64_MAX - 1,
         MIN_LEVELS,
         256,
         16384>;
@@ -675,7 +674,6 @@ void test_matching_sweep_suite(const char *label)
         uint32_t,
         void,
         UINT64_MAX,
-        UINT64_MAX - 1,
         MIN_LEVELS,
         MAX_LEVELS,
         MAX_ORDERS>;
@@ -821,7 +819,6 @@ void test_level3_order_meta_suite()
         uint32_t,
         TestOrderMeta, // (or void in test_prorata_sweep_suite)
         UINT64_MAX,
-        UINT64_MAX - 1,
         16,
         128,
         65536>;
@@ -922,7 +919,7 @@ void test_prorata_sweep_suite()
 
     // 1. Proportional floor + largest-remaining dust rounding
     {
-        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, void, UINT64_MAX, UINT64_MAX - 1, 16, 128, 65536> b;
+        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, void, UINT64_MAX, 16, 128, 65536> b;
 
         b.on_ask_add(1, 100, 25);
         b.on_ask_add(2, 100, 30);
@@ -953,7 +950,7 @@ void test_prorata_sweep_suite()
 
     // 2. Multi-level sweep (full wipeout of level 100 + partial pro-rata on level 101)
     {
-        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, void, UINT64_MAX, UINT64_MAX - 1, 16, 128, 65536> b;
+        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, void, UINT64_MAX, 16, 128, 65536> b;
         b.on_ask_add(1, 100, 10);
         b.on_ask_add(2, 100, 20);
         b.on_ask_add(3, 101, 40);
@@ -976,7 +973,7 @@ void test_prorata_sweep_suite()
     // 3. Deep-level (> 256 orders) threshold binary search path + OrderMeta
     {
         struct Meta { uint32_t tag = 0; };
-        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, Meta, UINT64_MAX, UINT64_MAX - 1, 16, 128, 65536> b;
+        Level3BookBuilder<uint64_t, 1, uint64_t, uint32_t, Meta, UINT64_MAX, 16, 128, 65536> b;
 
         for (uint32_t i = 0; i < 300; ++i)
             b.on_ask_add(i + 1, 500, (i < 100) ? 20u : 10u, Meta{i + 1});
