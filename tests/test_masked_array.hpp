@@ -8,6 +8,8 @@
 #include <print>
 #include "../masked_array.hpp"
 
+namespace test_ma
+{
 struct QuoteData32
 {
     uint32_t qty;
@@ -99,6 +101,8 @@ struct TestArrayHolder<true, CAPACITY, ElemTs...>
 template <uint32_t CAPACITY, typename PriceT, typename LevelData, typename Compare = std::less<>, bool USE_PTR = false>
 void test_masked_array_suite(const char *label)
 {
+    static_assert(CAPACITY >= 5 && CAPACITY <= 64);
+
     TestArrayHolder<USE_PTR, CAPACITY, PriceT, LevelData> arr_holder;
     auto &arr = arr_holder.get();
 
@@ -107,7 +111,7 @@ void test_masked_array_suite(const char *label)
 
     auto make_val = [](uint32_t seed) -> std::pair<PriceT, LevelData>
     {
-        return {static_cast<PriceT>(1000 + seed), LevelData::make(seed)};
+        return {static_cast<PriceT>(10 + (seed % 200)), LevelData::make(seed)};
     };
 
     auto clear_ref = [&]()
@@ -138,42 +142,48 @@ void test_masked_array_suite(const char *label)
         }
         if (arr.active_mask != expected_mask)
         {
-            std::println("FAIL [{}] mask got={:#x} expected={:#x}\n", label, arr.active_mask, expected_mask);
+            std::println("FAIL [{}] mask got={:#x} expected={:#x}", label, arr.active_mask, expected_mask);
             assert(false);
         }
         assert(arr.count() == static_cast<uint32_t>(std::popcount(expected_mask)));
         assert(arr.is_empty() == (expected_mask == 0));
     };
 
-    // 1. Deterministic sparse shifts: bit 0 gap, cross-register shifts (7->8, 15->16), empty-slot remove
+    // 1. Deterministic sparse shifts: bit 0 gap, cross-register shifts, empty-slot remove
     {
+        constexpr uint32_t S0      = (CAPACITY >= 16) ? 2 : 0;
+        constexpr uint32_t S1      = (CAPACITY >= 16) ? 10 : (CAPACITY - 2);
+        constexpr uint32_t INS_POS = (CAPACITY >= 16) ? 5 : 2;
+        constexpr uint32_t REM_GAP = (CAPACITY >= 16) ? 3 : 1;
+        constexpr uint32_t REM_OCC = (CAPACITY >= 16) ? 4 : 2;
+
         auto [p0, d0] = make_val(1);
-        arr.set(2, p0, std::move(d0));
-        ref[2] = make_val(1);
+        arr.set(S0, p0, std::move(d0));
+        ref[S0] = make_val(1);
 
         auto [p1, d1] = make_val(2);
-        arr.set(10, p1, std::move(d1));
-        ref[10] = make_val(2);
+        arr.set(S1, p1, std::move(d1));
+        ref[S1] = make_val(2);
         verify();
 
-        // Insert at pos 5 (between sparse slots 2 and 10; shifts 10 -> 11 across ZMM boundary 7/8)
+        // Insert at INS_POS (shifts S1 -> S1 + 1, crossing ZMM boundary when CAPACITY >= 16)
         auto [p2, d2] = make_val(3);
-        arr.insert(5, p2, std::move(d2));
-        for (uint32_t i = CAPACITY - 1; i > 5; --i)
+        arr.insert(INS_POS, p2, std::move(d2));
+        for (uint32_t i = CAPACITY - 1; i > INS_POS; --i)
             ref[i] = std::move(ref[i - 1]);
-        ref[5] = make_val(3);
+        ref[INS_POS] = make_val(3);
         verify();
 
-        // Remove an EMPTY gap slot (pos 3, between 2 and 5; shifts 5->4 and 11->10)
-        arr.remove(3);
-        for (uint32_t i = 3; i + 1 < CAPACITY; ++i)
+        // Remove an EMPTY gap slot (REM_GAP)
+        arr.remove(REM_GAP);
+        for (uint32_t i = REM_GAP; i + 1 < CAPACITY; ++i)
             ref[i] = std::move(ref[i + 1]);
         ref[CAPACITY - 1].reset();
         verify();
 
-        // Remove an OCCUPIED slot (pos 4; shifts 10 -> 9)
-        arr.remove(4);
-        for (uint32_t i = 4; i + 1 < CAPACITY; ++i)
+        // Remove an OCCUPIED slot (REM_OCC)
+        arr.remove(REM_OCC);
+        for (uint32_t i = REM_OCC; i + 1 < CAPACITY; ++i)
             ref[i] = std::move(ref[i + 1]);
         ref[CAPACITY - 1].reset();
         verify();
@@ -181,9 +191,9 @@ void test_masked_array_suite(const char *label)
         // Verify get<1> returns mutable lvalue reference LevelData& for non-SIMD columns
         if constexpr (requires(LevelData &d) { d.mutate(); })
         {
-            arr.set(4, PriceT{777}, make_val(7).second);
-            arr.template get<1>(4).mutate();
-            assert(arr.template get<1>(4).is_mutated(7));
+            arr.set(REM_OCC, PriceT{77}, make_val(7).second);
+            arr.template get<1>(REM_OCC).mutate();
+            assert(arr.template get<1>(REM_OCC).is_mutated(7));
         }
 
         arr.clear();
@@ -191,16 +201,21 @@ void test_masked_array_suite(const char *label)
         verify();
     }
 
-    // 2. Sparse lower_bound_or_find
+    // 2. Sparse find (lower_bound / upper_bound)
     {
         constexpr bool IS_MIN = Compare{}(PriceT{0}, PriceT{1});
-        constexpr uint32_t SPARSE_SLOTS[] = {1, 5, 8, 14, CAPACITY - 1};
-        constexpr uint32_t K = 5;
+        constexpr auto SPARSE_SLOTS = []() constexpr {
+            if constexpr (CAPACITY >= 16)
+                return std::array<uint32_t, 5>{1, 5, 8, 14, CAPACITY - 1};
+            else
+                return std::array<uint32_t, 5>{0, 1, 2, 3, CAPACITY - 1};
+        }();
+        constexpr uint32_t K = SPARSE_SLOTS.size();
 
         for (uint32_t i = 0; i < K; ++i)
         {
-            PriceT p = IS_MIN ? static_cast<PriceT>(100 + i * 20)
-                              : static_cast<PriceT>(500 - i * 20);
+            PriceT p = IS_MIN ? static_cast<PriceT>(10 + i * 20)
+                              : static_cast<PriceT>(200 - i * 20);
             auto [_, d] = make_val(50 + i);
             arr.set(SPARSE_SLOTS[i], p, std::move(d));
             ref[SPARSE_SLOTS[i]] = make_val(50 + i);
@@ -217,15 +232,15 @@ void test_masked_array_suite(const char *label)
         }
 
         // Misses: before first, between sparse slots, and past last
-        PriceT before_first = IS_MIN ? PriceT{50} : PriceT{600};
+        PriceT before_first = IS_MIN ? PriceT{5} : PriceT{250};
         auto [b_pos, b_found] = arr.template find<0>(before_first, Compare{});
         assert(!b_found && b_pos == SPARSE_SLOTS[0]);
 
-        PriceT between_1_2 = IS_MIN ? PriceT{130} : PriceT{470};
+        PriceT between_1_2 = IS_MIN ? PriceT{40} : PriceT{170};
         auto [m_pos, m_found] = arr.template find<0>(between_1_2, Compare{});
         assert(!m_found && m_pos == SPARSE_SLOTS[2]);
 
-        PriceT after_last = IS_MIN ? PriceT{999} : PriceT{10};
+        PriceT after_last = IS_MIN ? PriceT{250} : PriceT{5};
         auto [e_pos, e_found] = arr.template find<0>(after_last, Compare{});
         assert(!e_found && e_pos == SPARSE_SLOTS[K - 1] + 1);
 
@@ -233,14 +248,70 @@ void test_masked_array_suite(const char *label)
         clear_ref();
         verify();
 
-        // Empty array lower_bound_or_find returns {0, false}
+        // Empty array find returns {0, false}
+
+
         auto [empty_pos, empty_found] = arr.template find<0>(PriceT{100}, Compare{});
         assert(!empty_found && empty_pos == 0);
     }
 
-    // 3. scatter_from -> gather_to -> erase_mask across sparse 64-slot bucket
+    // Range remove(pos, len): dense prefix, cross-register range, sparse gaps, len == 0/1, and full clear
     {
-        constexpr uint32_t N = 6;
+        arr.clear();
+        clear_ref();
+
+        for (uint32_t i = 0; i < CAPACITY; ++i)
+        {
+            auto [p, d] = make_val(500 + i);
+            arr.append(p, std::move(d));
+            ref[i] = make_val(500 + i);
+        }
+        verify();
+
+        // len == 0 no-op
+        arr.remove(1, 0);
+        verify();
+
+        // len == 1 single-element delegation
+        arr.remove(1, 1);
+        for (uint32_t i = 1; i + 1 < CAPACITY; ++i)
+            ref[i] = std::move(ref[i + 1]);
+        ref[CAPACITY - 1].reset();
+        verify();
+
+        // Cross-register range removal with non-zero lane offset (when CAPACITY >= 24)
+        if constexpr (CAPACITY >= 24)
+        {
+            constexpr uint32_t POS = 5;
+            constexpr uint32_t LEN = 13;
+            uint32_t cur_cnt = arr.count();
+            arr.remove(POS, LEN);
+            for (uint32_t i = POS; i + LEN < cur_cnt; ++i)
+                ref[i] = std::move(ref[i + LEN]);
+            for (uint32_t i = cur_cnt - LEN; i < cur_cnt; ++i)
+                ref[i].reset();
+            verify();
+        }
+
+        // Prefix removal from index 0
+        uint32_t pref_len = std::min<uint32_t>(3, arr.count() - 1);
+        uint32_t cur_cnt  = arr.count();
+        arr.remove(0, pref_len);
+        for (uint32_t i = 0; i + pref_len < cur_cnt; ++i)
+            ref[i] = std::move(ref[i + pref_len]);
+        for (uint32_t i = cur_cnt - pref_len; i < cur_cnt; ++i)
+            ref[i].reset();
+        verify();
+
+        // Full drain (pos == 0, len == count)
+        arr.remove(0, arr.count());
+        clear_ref();
+        verify();
+    }
+
+    // 3. scatter_to -> gather_lanes -> erase_mask across sparse 64-slot bucket
+    {
+        constexpr uint32_t N = std::min<uint32_t>(CAPACITY, 6);
         for (uint32_t i = 0; i < N; ++i)
         {
             auto [p, d] = make_val(200 + i);
@@ -249,55 +320,43 @@ void test_masked_array_suite(const char *label)
 
         TestArrayHolder<USE_PTR, 64, LevelData> bucket_holder;
         auto &bucket = bucket_holder.get();
-
         alignas(64) uint32_t dst_slots[16]{0, 7, 8, 31, 32, 63};
         uint64_t slot_bits = 0;
         for (uint32_t i = 0; i < N; ++i)
             slot_bits |= (1ULL << dst_slots[i]);
+        arr.template scatter_to<1>(bucket, 0, N, _mm512_load_si512(dst_slots));
 
-        arr.template scatter_to<1>(bucket, 0, N, _mm512_load_si512(dst_slots), slot_bits);
         assert(bucket.active_mask == slot_bits);
 
         for (uint32_t i = 0; i < N; ++i)
         {
             auto expected = make_val(200 + i).second;
             assert(bucket.template get<0>(dst_slots[i]) == expected);
-            if constexpr (requires(const LevelData &d) { d.is_moved_from(); })
-                assert(arr.template get<1>(i).is_moved_from());
         }
 
         TestArrayHolder<USE_PTR, CAPACITY, PriceT, LevelData> dst_holder;
         auto &dst = dst_holder.get();
 
-        constexpr uint32_t DST_OFFSET = 3;
-        dst.gather_lanes(DST_OFFSET, slot_bits, Overloaded{
-            [&]<size_t Col>(__m512i vslots_u8, uint32_t lane_mask) -> __m512i
+        constexpr uint32_t DST_OFFSET = (CAPACITY >= 10) ? 3 : 0;
+        static_assert(DST_OFFSET + N <= CAPACITY);
+
+        bucket.template gather_to<1, 0>(dst, DST_OFFSET, slot_bits, Overloaded
+        {
+            [&](__m512i vslots_u8, uint64_t) -> __m512i
             {
-                if constexpr (Col == 0)
-                {
-                    using PTr = RegTraits<PriceT>;
-                    return PTr::add(PTr::set(PriceT{5000}), PTr::cvtepu8(vslots_u8));
-                }
-                else
-                {
-                    using DTr   = RegTraits<LevelData>;
-                    __m512i idx = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(vslots_u8));
-                    return DTr::gather_u32_idx(lane_mask, idx, bucket.template column<0>().regs);
-                }
+                using PTr = RegTraits<PriceT>;
+                return PTr::add(PTr::set(PriceT{100}), PTr::cvtepu8(vslots_u8));
             },
-            [&]<size_t Col>(uint32_t slot)
+            [&](uint32_t slot) -> PriceT
             {
-                if constexpr (Col == 0)
-                    return static_cast<PriceT>(5000 + slot);
-                else
-                    return std::move(bucket.template column<0>().get(slot));
+                return static_cast<PriceT>(100 + slot);
             }
         });
         assert(dst.active_mask == (((1ULL << N) - 1) << DST_OFFSET));
 
         for (uint32_t i = 0; i < N; ++i)
         {
-            assert(dst.template get<0>(DST_OFFSET + i) == static_cast<PriceT>(5000 + dst_slots[i]));
+            assert(dst.template get<0>(DST_OFFSET + i) == static_cast<PriceT>(100 + dst_slots[i]));
             auto expected = make_val(200 + i).second;
             assert(dst.template get<1>(DST_OFFSET + i) == expected);
         }
@@ -309,6 +368,110 @@ void test_masked_array_suite(const char *label)
             for (uint32_t i = 0; i < N; ++i)
                 assert(bucket.template get<0>(dst_slots[i]).is_default());
         }
+
+        // 3a. expand_to (strictly increasing slots crossing 31/32 boundary) across all column types
+        {
+            arr.clear();
+            for (uint32_t i = 0; i < N; ++i)
+            {
+                auto [p, d] = make_val(200 + i);
+                arr.insert(i, p, std::move(d));
+            }
+            TestArrayHolder<USE_PTR, 64, PriceT, LevelData> exp_holder;
+            auto &exp_dst = exp_holder.get();
+
+            alignas(64) uint32_t sorted_slots[16]{0, 7, 8, 31, 32, 63};
+            arr.expand_to(exp_dst, 0, N, _mm512_load_si512(sorted_slots));
+            assert(exp_dst.active_mask == slot_bits);
+
+            for (uint32_t i = 0; i < N; ++i)
+            {
+                auto [exp_p, exp_d] = make_val(200 + i);
+                assert(exp_dst.template get<0>(sorted_slots[i]) == exp_p);
+                assert(exp_dst.template get<1>(sorted_slots[i]) == exp_d);
+            }
+        }
+        arr.clear();
+        verify();
+    }
+
+        // 3b. gather_to (contiguous prefix + non-contiguous across NUM_REGS=1..8) + self-compact + for_each + update
+    {
+        constexpr uint32_t M = std::min<uint32_t>(CAPACITY, 12);
+        for (uint32_t i = 0; i < M; ++i)
+        {
+            auto [p, d] = make_val(300 + i);
+            arr.append(p, std::move(d));
+        }
+
+        TestArrayHolder<USE_PTR, CAPACITY, PriceT, LevelData> dst_holder;
+        auto &dst = dst_holder.get();
+
+        // Contiguous prefix fast path
+        constexpr uint32_t CONTIG_CNT = std::min<uint32_t>(M - 1, 5);
+        constexpr uint32_t CONTIG_OFF = (CAPACITY >= 8) ? 2 : 0;
+        static_assert(CONTIG_OFF + CONTIG_CNT <= CAPACITY);
+
+        uint64_t contig_mask = (1ULL << CONTIG_CNT) - 1;
+        uint64_t written     = arr.gather_to(dst, CONTIG_OFF, contig_mask);
+        assert(written == (contig_mask << CONTIG_OFF));
+        for (uint32_t i = 0; i < CONTIG_CNT; ++i)
+        {
+            assert(dst.template get<0>(CONTIG_OFF + i) == make_val(300 + i).first);
+            assert(dst.template get<1>(CONTIG_OFF + i) == make_val(300 + i).second);
+        }
+
+        // Re-populate arr and clear dst before non-contiguous gather_to
+        dst.clear();
+        arr.clear();
+        for (uint32_t i = 0; i < M; ++i)
+        {
+            auto [p, d] = make_val(300 + i);
+            arr.append(p, std::move(d));
+        }
+
+        uint64_t sparse_take = (1ULL << 0) | (1ULL << 2) | (1ULL << (M - 2)) | (1ULL << (M - 1));
+        uint32_t take_cnt    = static_cast<uint32_t>(std::popcount(sparse_take));
+        arr.gather_to(dst, 1, sparse_take);
+        assert(dst.count() == take_cnt);
+        {
+            uint32_t out_i = 0;
+            for (uint32_t s : BitRange{sparse_take})
+            {
+                assert(dst.template get<0>(1 + out_i) == make_val(300 + s).first);
+                assert(dst.template get<1>(1 + out_i) == make_val(300 + s).second);
+                ++out_i;
+            }
+        }
+
+        // Re-populate arr before self-compaction
+        arr.clear();
+        for (uint32_t i = 0; i < M; ++i)
+        {
+            auto [p, d] = make_val(300 + i);
+            arr.append(p, std::move(d));
+        }
+
+        uint64_t self_mask = (1ULL << 1) | (1ULL << 2) | (1ULL << (M - 1));
+        auto exp_1         = arr.template get<0>(1);
+        auto exp_2         = arr.template get<0>(2);
+        auto exp_end       = arr.template get<0>(M - 1);
+        arr.gather_to(arr, 1, self_mask);
+        assert(arr.active_mask == (((1ULL << M) - 1) & ~(1ULL << (M - 1))));
+        assert(arr.template get<0>(1) == exp_1);
+        assert(arr.template get<0>(2) == exp_2);
+        assert(arr.template get<0>(3) == exp_end);
+
+        // for_each (early exit) + update
+        uint32_t visited = 0;
+        arr.for_each([&](uint32_t, PriceT, const LevelData &) {
+            ++visited;
+            return visited < 2;
+        });
+        assert(visited == 2);
+
+        arr.template update<0>(1, [](PriceT &p) { p = static_cast<PriceT>(p + 7); });
+        assert(arr.template get<0>(1) == static_cast<PriceT>(exp_1 + 7));
 
         arr.clear();
         verify();
@@ -408,7 +571,7 @@ void test_masked_array_general_suite()
         // Scatter 2 levels (indices 1 and 2) into sparse bucket slots 5 and 19
         alignas(64) uint32_t slots[16]{5, 19};
         uint64_t slot_bits = (1ULL << 5) | (1ULL << 19);
-        src.template scatter_to<1>(bucket, 1, 2, _mm512_load_si512(slots), slot_bits);
+        src.template scatter_to<1>(bucket, 1, 2, _mm512_load_si512(slots));
 
         assert(bucket.count() == 2);
         assert(bucket.template get<0>(5).id == 4 && bucket.template get<0>(5).orders.size() == 2);
@@ -420,21 +583,19 @@ void test_masked_array_general_suite()
 
         // Gather from sparse bucket slots into dst at offset 1
         dst.insert(0, 999ULL, TrackedOrderList{9, {99}});
-        dst.gather_lanes(1, slot_bits, Overloaded
+        bucket.template gather_to<1, 0>(dst, 1, slot_bits, Overloaded
         {
-            [&]<size_t Col>(__m512i vslots_u8, uint32_t) -> __m512i
+            [](__m512i vslots_u8, uint64_t) -> __m512i
             {
                 using PTr = RegTraits<uint64_t>;
                 return PTr::add(PTr::set(2000ULL), PTr::cvtepu8(vslots_u8));
             },
-            [&]<size_t Col>(uint32_t slot)
+            [](uint32_t slot) -> uint64_t
             {
-                if constexpr (Col == 0)
-                    return 2000ULL + slot;
-                else
-                    return std::move(bucket.template column<0>().get(slot));
+                return 2000ULL + slot;
             }
         });
+
 
         bucket.erase_mask(slot_bits);
 
@@ -693,6 +854,107 @@ void test_masked_array_gather_and_self_compact()
             assert(dst.template get<0>(8 + i) == 500u + i);
     }
 
+    // 4. Full-array multi-chunk gather_to (12 items > BATCH = 8) + mixed copied/generated columns
+    {
+        TestArrayHolder<USE_PTR, 64, uint64_t, QuoteData64> src_h;
+        TestArrayHolder<USE_PTR, 64, uint64_t, QuoteData64> dst_h;
+        auto &src = src_h.get();
+        auto &dst = dst_h.get();
+
+        constexpr uint32_t sparse12[] = {0, 2, 5, 9, 14, 19, 25, 31, 38, 45, 54, 63};
+        for (uint32_t i = 0; i < 12; ++i)
+            src.set(sparse12[i], 200ULL + i, QuoteData64::make(i));
+
+        // 4a. Multi-chunk 1-to-1 gather_to (12 items across 2 chunks: 8 + 4)
+        uint64_t moved12 = src.gather_to(dst, 3, src.active_mask);
+        assert(moved12 == (_bzhi_u64(UINT64_MAX, 12) << 3));
+        assert(dst.active_mask == moved12);
+        for (uint32_t i = 0; i < 12; ++i)
+        {
+            assert(dst.template get<0>(3 + i) == 200ULL + i);
+            assert(dst.template get<1>(3 + i) == QuoteData64::make(i));
+        }
+
+        // 4b. Multi-chunk self-compaction (12 sparse items -> slots 0..11)
+        uint64_t self12 = src.gather_to(src, 0, src.active_mask);
+        assert(self12 == (_bzhi_u64(UINT64_MAX, 11) << 1)); // slot 0 stayed, slots 1..11 moved
+        assert(src.active_mask == _bzhi_u64(UINT64_MAX, 12));
+        for (uint32_t i = 0; i < 12; ++i)
+        {
+            assert(src.template get<0>(i) == 200ULL + i);
+            assert(src.template get<1>(i) == QuoteData64::make(i));
+        }
+
+        // 4c. Mixed generated Col 0 + copied Col 1 (gather_to<2, 1> across 12 items)
+        dst.clear();
+        uint64_t gen12 = src.template gather_to<2, 1>(dst, 2, src.active_mask, Overloaded
+        {
+            [](__m512i vslots_u8, uint64_t) -> __m512i
+            {
+                return _mm512_add_epi64(_mm512_set1_epi64(9000ULL), _mm512_cvtepu8_epi64(_mm512_castsi512_si128(vslots_u8)));
+            },
+            [](uint32_t slot) -> uint64_t
+            {
+                return 9000ULL + slot;
+            }
+        });
+        assert(gen12 == (_bzhi_u64(UINT64_MAX, 12) << 2));
+        for (uint32_t i = 0; i < 12; ++i)
+        {
+            assert(dst.template get<0>(2 + i) == 9000ULL + i);
+            assert(dst.template get<1>(2 + i) == QuoteData64::make(i));
+        }
+    }
+
+    // 5. All NUM_REGS dispatch paths (1, 2, 3, 4, 5, 8) across element sizes (1B, 2B, 4B, 8B)
+    {
+        auto verify_num_regs = []<typename ElemT, uint32_t CAP>()
+        {
+            TestArrayHolder<USE_PTR, CAP, ElemT> src_h;
+            TestArrayHolder<USE_PTR, CAP, ElemT> dst_h;
+            auto &src = src_h.get();
+            auto &dst = dst_h.get();
+
+            for (uint32_t i = 0; i < CAP; ++i)
+                src.set(i, static_cast<ElemT>(i + 10));
+
+            constexpr uint32_t LANES    = 64u / sizeof(ElemT);
+            constexpr uint32_t NUM_REGS = (CAP + LANES - 1) / LANES;
+            uint64_t mask = 0;
+            for (uint32_t r = 0; r < NUM_REGS; ++r)
+            {
+                uint32_t first = r * LANES;
+                uint32_t last  = std::min<uint32_t>(CAP - 1, (r + 1) * LANES - 1);
+                mask |= (1ULL << first) | (1ULL << last);
+            }
+
+            uint32_t expected_cnt = static_cast<uint32_t>(std::popcount(mask));
+            uint64_t moved        = src.gather_to(dst, 1, mask);
+            assert(moved == (_bzhi_u64(UINT64_MAX, expected_cnt) << 1));
+            assert(dst.active_mask == moved);
+
+            uint32_t out_i = 0;
+            for (uint32_t s : BitRange{mask})
+            {
+                assert(dst.template get<0>(1 + out_i) == static_cast<ElemT>(s + 10));
+                ++out_i;
+            }
+        };
+
+        verify_num_regs.template operator()<uint8_t,  64>(); // NUM_REGS == 1
+        verify_num_regs.template operator()<uint16_t, 32>(); // NUM_REGS == 1
+        verify_num_regs.template operator()<uint32_t, 16>(); // NUM_REGS == 1
+        verify_num_regs.template operator()<uint64_t, 8>();  // NUM_REGS == 1
+        verify_num_regs.template operator()<uint16_t, 64>(); // NUM_REGS == 2
+        verify_num_regs.template operator()<uint32_t, 32>(); // NUM_REGS == 2
+        verify_num_regs.template operator()<uint64_t, 16>(); // NUM_REGS == 2
+        verify_num_regs.template operator()<uint32_t, 48>(); // NUM_REGS == 3
+        verify_num_regs.template operator()<uint64_t, 24>(); // NUM_REGS == 3
+        verify_num_regs.template operator()<uint32_t, 64>(); // NUM_REGS == 4
+        verify_num_regs.template operator()<uint64_t, 32>(); // NUM_REGS == 4
+        verify_num_regs.template operator()<uint64_t, 40>(); // NUM_REGS == 5
+        verify_num_regs.template operator()<uint64_t, 64>(); // NUM_REGS == 8        
+    }
 
     std::println("[PASS] test_masked_array_gather_and_self_compact (USE_PTR={})", USE_PTR);
 }
@@ -700,106 +962,112 @@ void test_masked_array_gather_and_self_compact()
 template <bool USE_PTR = false>
 void test_masked_array_scatter()
 {
-    // 1. Multi-column SIMD scatter_to (src[src_offset ..] -> sparse dst slots)
-    {
-        TestArrayHolder<USE_PTR, 16, uint64_t, uint32_t> src_h;
-        TestArrayHolder<USE_PTR, 64, uint64_t, uint32_t> dst_h;
-        auto &src = src_h.get();
-        auto &dst = dst_h.get();
+    assert(TrackedOrderList::live_objects == 0);
 
-        for (uint32_t i = 0; i < 10; ++i)
-            src.set(i, 1000ULL + i, 50u + i);
-
-        // Pre-populate an unrelated active slot in dst to verify active_mask |= slot_bits preserves it
-        dst.set(2, 9999ULL, 999u);
-
-        constexpr uint32_t SRC_OFFSET = 3;
-        constexpr uint32_t COUNT      = 6;
-        alignas(64) uint32_t target_slots[16]{0, 7, 8, 19, 32, 63};
-        uint64_t slot_bits = 0;
-        for (uint32_t i = 0; i < COUNT; ++i)
-            slot_bits |= (1ULL << target_slots[i]);
-
-        src.scatter_to(dst, SRC_OFFSET, COUNT, _mm512_load_si512(target_slots), slot_bits);
-        assert(dst.active_mask == (slot_bits | (1ULL << 2)));
-        assert(dst.template get<0>(2) == 9999ULL && dst.template get<1>(2) == 999u);
-
-        for (uint32_t i = 0; i < COUNT; ++i)
-        {
-            assert(dst.template get<0>(target_slots[i]) == 1000ULL + SRC_OFFSET + i);
-            assert(dst.template get<1>(target_slots[i]) == 50u + SRC_OFFSET + i);
-        }
-    }
-
-    // 2. Direct scatter_lanes with mixed SIMD + computed columns
-    {
-        TestArrayHolder<USE_PTR, 64, uint64_t, uint32_t> dst_h;
-        auto &dst = dst_h.get();
-
-        constexpr uint32_t COUNT = 4;
-        alignas(64) uint32_t target_slots[16]{1, 14, 29, 55};
-        uint64_t slot_bits = 0;
-        for (uint32_t i = 0; i < COUNT; ++i)
-            slot_bits |= (1ULL << target_slots[i]);
-
-        __m512i vidx32 = _mm512_load_si512(target_slots);
-        dst.scatter_lanes(COUNT, vidx32, slot_bits, Overloaded{
-            [&]<size_t Col>(std::true_type, uint32_t) -> __m512i
-            {
-                if constexpr (Col == 0)
-                    return _mm512_add_epi64(_mm512_set1_epi64(7000ULL), _mm512_cvtepu32_epi64(_mm512_castsi512_si256(vidx32)));
-                else
-                    return _mm512_mullo_epi32(vidx32, _mm512_set1_epi32(10));
-            },
-            [&]<size_t Col>(uint32_t i)
-            {
-                if constexpr (Col == 0)
-                    return 7000ULL + target_slots[i];
-                else
-                    return target_slots[i] * 10u;
-            }
-        });
-
-        assert(dst.active_mask == slot_bits);
-        for (uint32_t i = 0; i < COUNT; ++i)
-        {
-            assert(dst.template get<0>(target_slots[i]) == 7000ULL + target_slots[i]);
-            assert(dst.template get<1>(target_slots[i]) == target_slots[i] * 10u);
-        }
-    }
-
-    // 3. Multi-column scatter_to with non-SIMD move-only TrackedOrderList (leak & move verification)
+    // 1. Multi-chunk 1-to-1 scatter_to (COUNT = 12 > BATCH = 8 for uint64_t) with SIMD + TrackedOrderList
     {
         TestArrayHolder<USE_PTR, 16, uint64_t, TrackedOrderList> src_h;
         TestArrayHolder<USE_PTR, 64, uint64_t, TrackedOrderList> dst_h;
         auto &src = src_h.get();
         auto &dst = dst_h.get();
 
-        src.set(0, 10ULL, TrackedOrderList{1, {10, 11}});
-        src.set(1, 20ULL, TrackedOrderList{2, {20, 21, 22}});
-        src.set(2, 30ULL, TrackedOrderList{3, {30}});
+        constexpr uint32_t SRC_OFFSET = 2;
+        constexpr uint32_t COUNT      = 12;
+        for (uint32_t i = 0; i < SRC_OFFSET + COUNT; ++i)
+            src.append(1000ULL + i, TrackedOrderList::make(i));
 
-        alignas(64) uint32_t target_slots[16]{4, 18, 45};
-        uint64_t slot_bits = (1ULL << 4) | (1ULL << 18) | (1ULL << 45);
+        alignas(64) uint32_t target_slots[16]{0, 3, 7, 8, 15, 16, 23, 31, 32, 40, 55, 63};
+        uint64_t slot_bits = 0;
+        for (uint32_t i = 0; i < COUNT; ++i)
+            slot_bits |= (1ULL << target_slots[i]);
 
-        src.scatter_to(dst, 0, 3, _mm512_load_si512(target_slots), slot_bits);
+        src.scatter_to(dst, SRC_OFFSET, COUNT, _mm512_load_si512(target_slots));
+
         assert(dst.active_mask == slot_bits);
-        assert(dst.template get<0>(4) == 10ULL && dst.template get<1>(4) == (TrackedOrderList{1, {10, 11}}));
-        assert(dst.template get<0>(18) == 20ULL && dst.template get<1>(18) == (TrackedOrderList{2, {20, 21, 22}}));
-        assert(dst.template get<0>(45) == 30ULL && dst.template get<1>(45) == (TrackedOrderList{3, {30}}));
+        assert(dst.count() == COUNT);
+        for (uint32_t i = 0; i < COUNT; ++i)
+        {
+            uint32_t slot = target_slots[i];
+            assert(dst.template get<0>(slot) == 1000ULL + SRC_OFFSET + i);
+            assert(dst.template get<1>(slot) == TrackedOrderList::make(SRC_OFFSET + i));
+            assert(src.template get<1>(SRC_OFFSET + i).orders.empty());
+        }
 
-        // Source non-SIMD elements were moved from
-        assert(src.template get<1>(0).orders.empty());
-        assert(src.template get<1>(1).orders.empty());
-        assert(src.template get<1>(2).orders.empty());
+        dst.clear();
+        src.clear();
     }
-
     assert(TrackedOrderList::live_objects == 0);
+
+    // 2. Mixed copied + generated columns (scatter_to<0, 2>) across SIMD and non-SIMD LevelData types
+    auto run_scatter_gen = []<typename LevelData>()
+    {
+        TestArrayHolder<USE_PTR, 16, uint64_t, LevelData> src_h;
+        TestArrayHolder<USE_PTR, 64, uint64_t, LevelData> dst_h;
+        auto &src = src_h.get();
+        auto &dst = dst_h.get();
+
+        constexpr uint32_t SRC_OFFSET = 1;
+        constexpr uint32_t COUNT      = 4;
+        for (uint32_t i = 0; i < SRC_OFFSET + COUNT; ++i)
+            src.append(500ULL + i * 10, LevelData::make(i));
+
+        alignas(64) uint32_t target_slots[16]{4, 18, 45, 61};
+        uint64_t slot_bits = 0;
+        for (uint32_t i = 0; i < COUNT; ++i)
+            slot_bits |= (1ULL << target_slots[i]);
+
+        src.template scatter_to<0, 2>(dst, SRC_OFFSET, COUNT, _mm512_load_si512(target_slots), Overloaded
+        {
+            [&](uint32_t off, uint32_t) -> __m512i
+            {
+                if constexpr (std::same_as<LevelData, QuoteData64>)
+                {
+                    const auto *ptr = reinterpret_cast<const std::byte *>(src.template column<0>().regs) + off * sizeof(uint64_t);
+                    __m512i vp      = _mm512_loadu_si512(ptr);
+                    __m512i vqty    = _mm512_and_si512(vp, _mm512_set1_epi64(0xFFFFFFFFULL));
+                    __m512i vcnt    = _mm512_slli_epi64(_mm512_set1_epi64(42ULL), 32);
+                    return _mm512_or_si512(vqty, vcnt);
+                }
+                return _mm512_setzero_si512();
+
+            },
+            [&](uint32_t src_idx) -> LevelData
+            {
+                if constexpr (std::same_as<LevelData, QuoteData64>)
+                    return QuoteData64{static_cast<uint32_t>(src.template get<0>(src_idx)), 42u};
+                else
+                    return LevelData::make(static_cast<uint32_t>(src.template get<0>(src_idx)));
+            }
+        });
+
+        assert(dst.active_mask == slot_bits);
+        for (uint32_t i = 0; i < COUNT; ++i)
+        {
+            uint32_t slot   = target_slots[i];
+            uint64_t exp_px = 500ULL + (SRC_OFFSET + i) * 10;
+            assert(dst.template get<0>(slot) == exp_px);
+            if constexpr (std::same_as<LevelData, QuoteData64>)
+                assert(dst.template get<1>(slot) == (QuoteData64{static_cast<uint32_t>(exp_px), 42u}));
+            else
+                assert(dst.template get<1>(slot) == LevelData::make(static_cast<uint32_t>(exp_px)));
+        }
+
+        dst.clear();
+        src.clear();
+    };
+
+    run_scatter_gen.template operator()<QuoteData64>();
+    run_scatter_gen.template operator()<LargeQuote24>();
+    run_scatter_gen.template operator()<TrackedOrderList>();
+    assert(TrackedOrderList::live_objects == 0);
+
     std::println("[PASS] test_masked_array_scatter (USE_PTR={})", USE_PTR);
+}
 }
 
 void test_masked_array()
 {
+    using namespace test_ma;
     auto check_no_leaks = []() { assert(TrackedOrderList::live_objects == 0); };
 
     template for (constexpr bool USE_PTR : {false, true})
@@ -810,14 +1078,23 @@ void test_masked_array()
         test_masked_array_suite<32, uint32_t, QuoteData32, std::greater<>, USE_PTR>("MaskedArray<32, uint32_t, QuoteData32, std::greater<>>");
         test_masked_array_suite<64, uint64_t, QuoteData64, std::less<>, USE_PTR>("MaskedArray<64, uint64_t, QuoteData64, std::less<>>");
         test_masked_array_suite<64, uint64_t, QuoteData64, std::greater<>, USE_PTR>("MaskedArray<64, uint64_t, QuoteData64, std::greater<>>");
+
+        test_masked_array_suite<8, uint64_t, QuoteData64, std::less<>, USE_PTR>("MaskedArray<8, uint64_t, QuoteData64, std::less<>>");
+        
+        test_masked_array_suite<32, uint64_t, QuoteData64, std::less<>, USE_PTR>("MaskedArray<32, uint64_t, QuoteData64, std::less<>>");
+        test_masked_array_suite<64, uint16_t, QuoteData32, std::less<>, USE_PTR>("MaskedArray<64, uint16_t, QuoteData32, std::less<>>");
+        test_masked_array_suite<64, uint8_t, QuoteData32, std::less<>, USE_PTR>("MaskedArray<64, uint8_t, QuoteData32, std::less<>>");
+        test_masked_array_suite<5,  uint64_t, QuoteData64, std::less<>, USE_PTR>("MaskedArray<5, uint64_t, QuoteData64, std::less<>>");
+        test_masked_array_suite<12, uint64_t, QuoteData64, std::less<>, USE_PTR>("MaskedArray<12, uint64_t, QuoteData64, std::less<>>");
+        test_masked_array_suite<20, uint32_t, QuoteData32, std::less<>, USE_PTR>("MaskedArray<20, uint32_t, QuoteData32, std::less<>>");
         test_masked_array_suite<24, uint64_t, LargeQuote24, std::less<>, USE_PTR>("MaskedArray<24, uint64_t, LargeQuote24, std::less<>>");
         test_masked_array_suite<24, uint64_t, LargeQuote24, std::greater<>, USE_PTR>("MaskedArray<24, uint64_t, LargeQuote24, std::greater<>>");
-
-        check_no_leaks();
         test_masked_array_suite<24, uint64_t, TrackedOrderList, std::less<>, USE_PTR>("MaskedArray<24, uint64_t, TrackedOrderList, std::less<>>");
         test_masked_array_suite<24, uint64_t, TrackedOrderList, std::greater<>, USE_PTR>("MaskedArray<24, uint64_t, TrackedOrderList, std::greater<>>");
         test_masked_array_suite<64, uint64_t, TrackedOrderList, std::less<>, USE_PTR>("MaskedArray<64, uint64_t, TrackedOrderList, std::less<>>");
         test_masked_array_suite<64, uint64_t, TrackedOrderList, std::greater<>, USE_PTR>("MaskedArray<64, uint64_t, TrackedOrderList, std::greater<>>");
+
+
         check_no_leaks();
 
         test_masked_array_general_suite<USE_PTR>();

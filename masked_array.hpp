@@ -16,27 +16,6 @@
 #include "avx512_ops.hpp"
 #include "meta_helpers.hpp"
 
-struct BitRange
-{
-    uint64_t mask;
-
-    struct Iterator
-    {
-        uint64_t m;
-        constexpr uint32_t operator*() const noexcept { return std::countr_zero(m); }
-        constexpr Iterator &operator++() noexcept
-        {
-            m &= m - 1;
-            return *this;
-        }
-        constexpr bool operator!=(std::default_sentinel_t) const noexcept { return m != 0; }
-    };
-
-    constexpr Iterator begin() const noexcept { return {mask}; }
-    static constexpr std::default_sentinel_t end() noexcept { return {}; }
-};
-
-
 template <typename T>
 concept ColumnElem = std::movable<T>;
 
@@ -68,22 +47,21 @@ struct MaskedColumn
     void insert(uint32_t pos, uint32_t count, auto &&val)
     {
         [[assume(pos <= count && count < CAPACITY)]];
-        for (uint32_t i = count; i > pos; --i)
-        {
-            elems[i] = std::move(elems[i - 1]);
-        }
+        std::move_backward(&elems[pos], &elems[count], &elems[count + 1]);
         elems[pos] = std::forward<decltype(val)>(val);
     }
 
-    void remove(uint32_t pos, uint32_t count, auto&& fill)
+    void remove(uint32_t pos, uint32_t count)
     {
-        [[assume(pos < count && count <= CAPACITY)]];
-        for (uint32_t i = pos + 1; i < count; ++i)
-        {
-            elems[i - 1] = std::move(elems[i]);
-        }
-        elems[count - 1] = std::forward<decltype(fill)>(fill);
+        remove(pos,1,count);
     }
+
+    void remove(uint32_t pos, uint32_t len, uint32_t count)
+    {
+        [[assume(len >= 1u && pos + len <= count && count <= CAPACITY)]];
+        std::move(&elems[pos + len], &elems[count], &elems[pos]);
+    }
+
 };
 
 template <FastSimdElem ElemT, uint32_t CAPACITY, size_t ColIdx>
@@ -137,12 +115,12 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
 
         uint32_t lane    = pos % LANES;
         regs[target_reg] = Tr::set_lane(
-            Tr::alignr_right1(cur, UINT64_MAX << (lane + 1u), cur),
+            Tr::alignr_right1(cur, (UINT64_MAX << 1) << lane, cur),
             lane,
             to_bits(val));
     }
 
-    void remove(uint32_t pos, uint32_t count, ElemT fill = {}) noexcept
+    void remove(uint32_t pos, uint32_t count) noexcept
     {
         [[assume(pos < count && count <= CAPACITY)]];
         uint32_t target_reg = pos / LANES;
@@ -159,8 +137,33 @@ struct MaskedColumn<ElemT, CAPACITY, ColIdx>
             cur          = next;
             mask         = UINT64_MAX;
         }
-        regs[last_reg] = Tr::alignr_left1(cur, mask, Tr::set(to_bits(fill)));
+        regs[last_reg] = Tr::alignr_left1(cur, mask, Tr::zero());
     }
+
+    void remove(uint32_t pos, uint32_t len, uint32_t count) noexcept
+    {
+        [[assume(len >= 1u && pos + len <= count && count <= CAPACITY)]];
+        const uint32_t dst_reg  = pos / LANES;
+        const uint32_t last_src = (count - 1u) / LANES;
+        const uint32_t reg_off  = len / LANES;
+        const uint32_t shift    = len % LANES;
+        const uint32_t last_dst = last_src - reg_off;
+
+        const __m512i vidx = Tr::add(Tr::iota(), Tr::set(shift));
+        uint64_t mask      = UINT64_MAX << (pos % LANES);
+
+        auto cur = regs[dst_reg + reg_off];
+        for (uint32_t r = dst_reg; r < last_dst; ++r)
+        {
+            auto next = regs[r + reg_off + 1u];
+            regs[r]   = Tr::blend(static_cast<typename Tr::MaskT>(mask), regs[r], Tr::permutex2var(cur, vidx, next));
+            cur       = next;
+            mask      = UINT64_MAX;
+        }
+        regs[last_dst] = Tr::blend(static_cast<typename Tr::MaskT>(mask), regs[last_dst], Tr::permutex2var(cur, vidx, Tr::zero()));
+    }
+
+
 };
 
 
@@ -266,42 +269,58 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
         using ElemT = ElemTs...[Col];
         using Tr    = RegTraits<ElemT>;
         using MaskT = typename Tr::MaskT;
-        constexpr uint32_t LANES = 64 / sizeof(ElemT);
-        constexpr uint32_t N_REGS = (CAPACITY + LANES - 1) / LANES;
+        constexpr uint32_t LANES       = 64 / sizeof(ElemT);
+        constexpr uint32_t N_REGS      = (CAPACITY + LANES - 1) / LANES;
+        constexpr uint32_t UNROLL_REGS = std::min(N_REGS, 4u);
 
-        uint64_t valid_all = active_mask;
-        if (valid_all == 0)
+        if constexpr (CAPACITY < 64)
+            [[assume((active_mask >> CAPACITY) == 0)]];
+
+        if (active_mask == 0)
             return {0u, false};
 
-        __m512i  vtarget = Tr::set(to_bits(key));
+        __m512i vtarget = Tr::set(to_bits(key));
         const auto& col = column<Col>();
+        std::pair<uint32_t, bool> res{};
 
-        for (uint32_t r = 0; r < N_REGS; ++r, valid_all >>= LANES) 
+        auto try_reg = [&] [[gnu::always_inline]] (uint32_t r) noexcept -> bool
         {
+            auto reg_mask = static_cast<MaskT>(active_mask >> (r * LANES));
             auto reg = col.regs[r];
             auto m_bound = [=]() -> MaskT
             {
                 if constexpr (comp(ElemT{0}, ElemT{1})) 
-                {
-                    return Tr::cmple(valid_all, vtarget, reg);
-                } 
+                    return Tr::cmple(reg_mask, vtarget, reg);
                 if constexpr (comp(ElemT{1}, ElemT{0})) 
-                {
-                    return Tr::cmpge(valid_all, vtarget, reg);
-                }
+                    return Tr::cmpge(reg_mask, vtarget, reg);
             }();
 
             if (m_bound) [[likely]]
             {
-                auto eq = Tr::cmpeq(valid_all, vtarget, reg);        
+                auto eq = Tr::cmpeq(reg_mask, vtarget, reg);        
                 uint32_t pos = r * LANES + std::countr_zero(m_bound);
                 [[assume(pos < CAPACITY && ((active_mask >> pos) & 1ULL) != 0)]];
-                return {pos, eq != 0};
+                res = {pos, eq != 0};
+                return true;
+            }
+            return false;
+        };
+
+        template for (constexpr uint32_t r : std::views::iota(0u, UNROLL_REGS))
+        {
+            if (try_reg(r))
+                return res;
+        }
+
+        if constexpr (N_REGS > UNROLL_REGS)
+        {
+            for (uint32_t r = UNROLL_REGS; r < N_REGS; ++r)
+            {
+                if (try_reg(r))
+                    return res;
             }
         }
 
-        if constexpr (CAPACITY < 64)
-            [[assume((active_mask >> CAPACITY) == 0)]];
         return {64u - std::countl_zero(active_mask), false}; 
     }
 
@@ -321,8 +340,7 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
         }
         active_mask = (_pdep_u64(active_mask, ~bit) | bit) & FULL_MASK;
     }
-
-
+        
     template <size_t Col = 0, std::invocable<ElemTs... [Col] &> Fn>
     void update(uint32_t slot, Fn &&fn)
     {
@@ -339,25 +357,41 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
         }
     }
 
-    void remove(uint32_t pos)
+    void remove(uint32_t pos) noexcept
     {
         [[assume(pos < CAPACITY)]];
-        uint64_t bit = 1ULL << pos;
-        uint32_t count = 64u - std::countl_zero(active_mask | bit);
-        [[assume(count <= CAPACITY)]];
+        uint64_t bit  = 1ULL << pos;
+        uint32_t span = 64u - std::countl_zero(active_mask | bit);
+        [[assume(span <= CAPACITY)]];
 
         template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
         {
-            column<I>().remove(pos, count, ElemTs...[I]{});
+            column<I>().remove(pos, span);
         }
         active_mask = _pext_u64(active_mask, ~bit);
+    }
+
+    void remove(uint32_t pos, uint32_t len) noexcept
+    {
+        [[assume(pos + len <= CAPACITY)]];
+        uint32_t span = 64u - std::countl_zero(active_mask | _bzhi_u64(UINT64_MAX, pos + len));
+        [[assume(span <= CAPACITY)]];
+
+        template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
+        {
+            column<I>().remove(pos, len, span);
+        }
+
+        uint64_t low  = _bzhi_u64(active_mask, pos);
+        uint64_t high = _bextr_u64(active_mask, pos + len, 64u - (pos + len)) << pos;
+        active_mask   = low | high;
     }
 
     template <typename... Args>
         requires(sizeof...(Args) == sizeof...(ElemTs))
     void append(Args &&...vals) 
     {
-        uint32_t idx = count();
+        uint32_t idx = 64u - std::countl_zero(active_mask);
         [[assume(idx < CAPACITY)]];
         active_mask |= (1ULL << idx);
         template for (constexpr size_t I : std::views::iota(0uz, sizeof...(ElemTs)))
@@ -470,14 +504,14 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
             }
         }(std::index_sequence_for<ElemTs...>{});
     }
-
+    
     template <typename Fn>
     void gather_lanes(uint32_t dst_offset, uint64_t take_mask, Fn &&fn)
     {
         uint32_t cnt = std::popcount(take_mask);
         [[assume(dst_offset + cnt <= CAPACITY)]];
 
-        auto lane_mask = _bzhi_u32(UINT32_MAX, cnt);
+        auto lane_mask = _bzhi_u64(UINT64_MAX, cnt);
         __m512i vslots_u8{};
         if constexpr ((FastSimdElem<ElemTs> || ...))
         {
@@ -504,96 +538,122 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
         active_mask |= (_bzhi_u64(UINT64_MAX, cnt) << dst_offset);
     }
 
-    template <size_t... SrcCols, typename DstLoc, uint32_t DstCap, ColumnElem... DstTs>
-        requires ((sizeof...(SrcCols) == 0 && (std::same_as<ElemTs, DstTs> && ...)) ||
-                  (sizeof...(SrcCols) == sizeof...(DstTs) && (std::same_as<ElemTs...[SrcCols], DstTs> && ...)))
-    uint64_t gather_to(this auto &&self, BasicMaskedArray<DstLoc, DstCap, DstTs...> &dst, uint32_t dst_offset, uint64_t take_mask)
+    template <size_t... SrcCols, typename DstLoc, uint32_t DstCap, ColumnElem... DstTs, typename... Gens>
+        requires ((sizeof...(SrcCols) == 0 && sizeof...(Gens) == 0 && (std::same_as<ElemTs, DstTs> && ...)) ||
+                  (sizeof...(SrcCols) == sizeof...(DstTs) &&
+                   sizeof...(Gens) == (0uz + ... + (SrcCols >= sizeof...(ElemTs) ? 1uz : 0uz)) &&
+                   ((SrcCols >= sizeof...(ElemTs) || std::same_as<ElemTs...[std::min<size_t>(SrcCols, sizeof...(ElemTs) - 1)], DstTs>) && ...)))
+    uint64_t gather_to(this auto &&self, BasicMaskedArray<DstLoc, DstCap, DstTs...> &dst, uint32_t dst_offset, uint64_t src_mask, Gens &&...gens)
     {
-        [[assume(take_mask != 0)]];
-        [[assume((take_mask & ~self.active_mask) == 0)]];
-
-        constexpr auto col_map = []() consteval
+        if constexpr (sizeof...(SrcCols) == 0)
         {
-            if constexpr (sizeof...(SrcCols) == 0)
-            {
-                std::array<size_t, sizeof...(ElemTs)> a{};
-                for (size_t i = 0; i < sizeof...(ElemTs); ++i) a[i] = i;
-                return a;
-            }
-            else
-                return std::array{SrcCols...};
-        }();
-
-        auto gather_range = [&](uint32_t out_offset, uint64_t src_mask) -> uint64_t
-        {
-            uint32_t cnt      = std::popcount(src_mask);
-            uint64_t dst_bits = _bzhi_u64(UINT64_MAX, cnt) << out_offset;
-
-            if ((src_mask & (src_mask + 1)) == 0)
-            {
-                auto lane_mask = _bzhi_u32(UINT32_MAX, cnt);
-                [[assume(out_offset + cnt <= DstCap)]];
-
-                template for (constexpr size_t DstCol : std::views::iota(0uz, sizeof...(DstTs)))
-                {
-                    constexpr size_t SrcCol = col_map[DstCol];
-                    using DstT              = DstTs...[DstCol];
-                    if constexpr (FastSimdElem<DstT>)
-                    {
-                        using Tr      = RegTraits<DstT>;
-                        auto *dst_ptr = static_cast<std::byte *>(static_cast<void *>(dst.template column<DstCol>().regs)) + out_offset * sizeof(DstT);
-                        Tr::storeu(dst_ptr, lane_mask, Tr::loadu(lane_mask, self.template column<SrcCol>().regs));
-                    }
-                    else
-                    {
-                        for (uint32_t i = 0; i < cnt; ++i)
-                            dst.template column<DstCol>().set(out_offset + i, std::move(self.template column<SrcCol>().get(i)));
-                    }
-                }
-
-                dst.active_mask |= dst_bits;
-                return dst_bits;
-            }
-
-            dst.gather_lanes(out_offset, src_mask, Overloaded
-            {
-                [&]<size_t DstCol>(__m512i vslots_u8, uint32_t lane_mask) -> __m512i
-                {
-                    constexpr size_t SrcCol = col_map[DstCol];
-                    using Tr                = RegTraits<ElemTs...[SrcCol]>;
-                    __m512i idx             = Avx512Ops<4>::cvtepu8(vslots_u8);
-                    return Tr::gather_u32_idx(lane_mask, idx, self.template column<SrcCol>().regs);
-                },
-                [&]<size_t DstCol>(uint32_t slot)
-                {
-                    return std::move(self.template column<col_map[DstCol]>().get(slot));
-                }
-            });
-
-            return dst_bits;
-        };
-
-        if constexpr (std::same_as<std::remove_reference_t<decltype(self)>, BasicMaskedArray<DstLoc, DstCap, DstTs...>>)
-        {
-            if (&self == &dst)
-            {
-                [[assume(dst_offset < 64)]];
-                [[assume((take_mask & ((1ULL << dst_offset) - 1)) == 0)]];
-
-                uint64_t shifted   = take_mask >> dst_offset;
-                uint64_t unchanged = (shifted ^ (shifted & (shifted + 1))) << dst_offset;
-                uint64_t moved     = take_mask ^ unchanged;
-
-                dst.active_mask &= ~moved;
-                return gather_range(dst_offset + std::popcount(unchanged), moved);
-            }
+            return [&]<size_t... Is>(std::index_sequence<Is...>) {
+                return std::forward<decltype(self)>(self).template gather_to<Is...>(dst, dst_offset, src_mask);
+            }(std::index_sequence_for<DstTs...>{});
         }
+        else
+        {
+            constexpr size_t NUM_SRC = sizeof...(ElemTs);
+            constexpr auto SRC_MAP = []() consteval {
+                std::array<size_t, sizeof...(SrcCols)> m{SrcCols...};
+                for (size_t i = 0, g = 0; i < m.size(); ++i)
+                    if (m[i] >= NUM_SRC) m[i] = NUM_SRC + g++;
+                return m;
+            }();
+            constexpr uint32_t BATCH = std::remove_cvref_t<decltype(dst)>::MAX_BATCH_LANES;
 
-        return gather_range(dst_offset, take_mask);
+            uint64_t rem      = src_mask;
+            uint32_t cur_off  = dst_offset;
+            uint64_t all_bits = 0;
+
+            while (rem != 0)
+            {
+                uint64_t chunk = (BATCH == 64) ? rem : _pdep_u64(_bzhi_u64(UINT64_MAX, BATCH), rem);
+                uint32_t cnt   = std::popcount(chunk);
+                [[assume(cnt > 0)]];
+
+                uint64_t out_offset   = cur_off;
+                uint64_t move_mask    = chunk;
+                uint64_t unchanged    = 0;
+
+                if constexpr (std::same_as<std::remove_cvref_t<decltype(self)>, BasicMaskedArray<DstLoc, DstCap, DstTs...>>)
+                {
+                    if (&self == &dst)
+                    {
+                        uint64_t shifted = chunk >> cur_off;
+                        unchanged        = (shifted ^ (shifted & (shifted + 1))) << cur_off;
+                        move_mask        = chunk ^ unchanged;
+                        out_offset      += std::popcount(unchanged);
+                        if (move_mask == 0)
+                        {
+                            cur_off += cnt;
+                            rem     ^= chunk;
+                            continue;
+                        }
+                        dst.active_mask &= ~move_mask;
+                    }
+                }
+
+                dst.gather_lanes(out_offset, move_mask, Overloaded
+                {
+                    [&]<size_t DstCol>(__m512i vslots_u8, uint64_t lane_mask) -> __m512i
+                    {
+                        constexpr size_t S = SRC_MAP[DstCol];
+                        if constexpr (S < NUM_SRC)
+                        {
+                            using SrcT          = ElemTs...[S];
+                            using Tr            = RegTraits<SrcT>;
+                            const auto &src_col = self.template column<S>();
+
+                            if constexpr (src_col.NUM_REGS == 1)
+                                return Tr::permutexvar(Tr::cvtepu8(vslots_u8), src_col.regs[0]);
+                            else if constexpr (src_col.NUM_REGS == 2)
+                                return Tr::permutex2var(src_col.regs[0], Tr::cvtepu8(vslots_u8), src_col.regs[1]);
+                            else if constexpr (src_col.NUM_REGS == 3)
+                            {
+                                constexpr uint32_t LANES = src_col.LANES;
+                                __m512i idx  = Tr::cvtepu8(vslots_u8);
+                                __m512i lo01 = Tr::permutex2var(src_col.regs[0], idx, src_col.regs[1]);
+                                auto hi_mask = Tr::cmpge(idx, Tr::set(2u * LANES));
+                                return Tr::permutexvar(lo01, hi_mask, idx, src_col.regs[2]);
+                            }
+                            else if constexpr (src_col.NUM_REGS == 4)
+                            {
+                                constexpr uint32_t LANES = src_col.LANES;
+                                __m512i idx  = Tr::cvtepu8(vslots_u8);
+                                __m512i lo01 = Tr::permutex2var(src_col.regs[0], idx, src_col.regs[1]);
+                                __m512i hi23 = Tr::permutex2var(src_col.regs[2], idx, src_col.regs[3]);
+                                auto hi_mask = Tr::cmpge(idx, Tr::set(2u * LANES));
+                                return Tr::blend(hi_mask, lo01, hi23);
+                            }
+                            else
+                                return Tr::gather(lane_mask, Avx512Ops<4>::cvtepu8(vslots_u8), src_col.regs);
+                        }
+                        else
+                        {
+                            return gens...[S - NUM_SRC](vslots_u8, lane_mask);
+                        }
+                    },
+                    [&]<size_t DstCol>(uint32_t slot)
+                    {
+                        constexpr size_t S = SRC_MAP[DstCol];
+                        if constexpr (S < NUM_SRC)
+                            return std::move(self.template column<S>().get(slot));
+                        else
+                            return gens...[S - NUM_SRC](slot);
+                    }
+                });
+
+                all_bits |= (_bzhi_u64(UINT64_MAX, std::popcount(move_mask)) << out_offset);
+                cur_off  += cnt;
+                rem      ^= chunk;
+            }
+            return all_bits;
+        }
     }
     
-    template <typename Fn>
-    void scatter_lanes(uint32_t count, __m512i vidx32, uint64_t slot_bits, Fn &&fn)
+    template <bool Sorted = false, typename Fn>
+    void scatter_lanes(uint32_t count, __m512i vidx, uint64_t slot_bits, Fn &&fn)
     {
         [[assume(count > 0)]];
         [[assume((uint32_t)std::popcount(slot_bits) == count)]];
@@ -607,18 +667,22 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
 
         alignas(64) uint32_t dst_slots[16];
         if constexpr (!(FastSimdElem<ElemTs> && ...))
-            _mm512_store_si512(dst_slots, vidx32);
+            _mm512_store_si512(dst_slots, vidx);
 
         template for (constexpr size_t Col : std::views::iota(0uz, sizeof...(ElemTs)))
         {
             using ElemT = ElemTs...[Col];
             if constexpr (FastSimdElem<ElemT>)
             {
-                RegTraits<ElemT>::scatter_u32_idx(column<Col>().regs, lane_mask, vidx32, fn.template operator()<Col>(std::true_type{}, lane_mask));
+                auto vdata = fn.template operator()<Col>(std::true_type{}, lane_mask);
+                if constexpr (Sorted)
+                    RegTraits<ElemT>::expand(column<Col>().regs, lane_mask, vidx, vdata);
+                else
+                    RegTraits<ElemT>::scatter(column<Col>().regs, lane_mask, vidx, vdata);
             }
             else
             {
-                for (uint32_t i = 0; i < count; ++i)
+                for (uint32_t i = count; i-- > 0;)
                     column<Col>().set(dst_slots[i], fn.template operator()<Col>(i));
             }
         }
@@ -626,41 +690,119 @@ struct BasicMaskedArray : Locator::template Type<MaskedArrayStorage<CAPACITY, El
         active_mask |= slot_bits;
     }
 
-    template <size_t... SrcCols, typename DstLoc, uint32_t DstCap, ColumnElem... DstTs>
-        requires ((sizeof...(SrcCols) == 0 && (std::same_as<ElemTs, DstTs> && ...)) ||
-                  (sizeof...(SrcCols) == sizeof...(DstTs) && (std::same_as<ElemTs...[SrcCols], DstTs> && ...)))
-    void scatter_to(this auto &&self, BasicMaskedArray<DstLoc, DstCap, DstTs...> &dst, uint32_t src_offset, uint32_t count, __m512i vidx32, uint64_t slot_bits)
+    // `vidx` holds up to 16 uint32_t destination indices (0..63) in 1 ZMM register
+    template <bool Sorted = false, size_t... SrcCols, typename DstLoc, uint32_t DstCap, ColumnElem... DstTs, typename... Gens>
+        requires ((sizeof...(SrcCols) == 0 && sizeof...(Gens) == 0 && (std::same_as<ElemTs, DstTs> && ...)) ||
+                  (sizeof...(SrcCols) == sizeof...(DstTs) &&
+                   sizeof...(Gens) == (0uz + ... + (SrcCols >= sizeof...(ElemTs) ? 1uz : 0uz)) &&
+                   ((SrcCols >= sizeof...(ElemTs) || std::same_as<ElemTs...[std::min<size_t>(SrcCols, sizeof...(ElemTs) - 1)], DstTs>) && ...)))
+    void scatter_to_impl(this auto &&self, BasicMaskedArray<DstLoc, DstCap, DstTs...> &dst, uint32_t src_offset, uint32_t count, __m512i vidx, Gens &&...gens)
     {
-        [[assume(static_cast<const void *>(&self) != static_cast<const void *>(&dst))]];
-        [[assume(src_offset + count <= CAPACITY)]];
-
-        constexpr auto col_map = []() consteval
+        if constexpr (sizeof...(SrcCols) == 0)
         {
-            if constexpr (sizeof...(SrcCols) == 0)
-            {
-                std::array<size_t, sizeof...(ElemTs)> a{};
-                for (size_t i = 0; i < sizeof...(ElemTs); ++i) a[i] = i;
-                return a;
-            }
-            else
-                return std::array{SrcCols...};
-        }();
-
-        dst.scatter_lanes(count, vidx32, slot_bits, Overloaded
+            [&]<size_t... Is>(std::index_sequence<Is...>) {
+                std::forward<decltype(self)>(self).template scatter_to_impl<Sorted, Is...>(dst, src_offset, count, vidx);
+            }(std::index_sequence_for<DstTs...>{});
+        }
+        else
         {
-            [=, &self]<size_t DstCol>(std::true_type, uint32_t lane_mask) -> __m512i
+            if constexpr (std::same_as<std::remove_cvref_t<decltype(self)>, BasicMaskedArray<DstLoc, DstCap, DstTs...>>)
+                [[assume(&self != &dst)]];
+            [[assume(count > 0 && count <= 16u)]];
+            [[assume(src_offset + count <= CAPACITY)]];
+
+            constexpr size_t NUM_SRC = sizeof...(ElemTs);
+            constexpr auto SRC_MAP = []() consteval 
             {
-                constexpr size_t SrcCol = col_map[DstCol];
-                using ElemT             = ElemTs...[SrcCol];
-                const auto *src_ptr     = static_cast<const std::byte *>(static_cast<const void *>(self.template column<SrcCol>().regs)) + src_offset * sizeof(ElemT);
-                return RegTraits<ElemT>::loadu(lane_mask, src_ptr);
-            },
-            [=, &self]<size_t DstCol>(uint32_t i)
+                std::array<size_t, sizeof...(SrcCols)> m{SrcCols...};
+                for (size_t i = 0, g = 0; i < m.size(); ++i)
+                    if (m[i] >= NUM_SRC) m[i] = NUM_SRC + g++;
+                return m;
+            }();
+            
+            constexpr uint32_t BATCH = std::min<uint32_t>(std::remove_cvref_t<decltype(dst)>::MAX_BATCH_LANES, 16u);
+
+            uint32_t cur_off = src_offset;
+            uint32_t rem_cnt = count;
+            __m512i cur_idx  = vidx;
+
+            do
             {
-                return std::move(self.template column<col_map[DstCol]>().get(src_offset + i));
-            }
-        });
+                uint32_t chunk_cnt = std::min<uint32_t>(rem_cnt, BATCH);
+
+                uint64_t chunk_bits = [&]() noexcept -> uint64_t
+                {
+                    using Ops64   = Avx512Ops<8>;
+                    __m512i ones  = Ops64::set(1);
+                    __m512i idxlo = Ops64::cvtepu32(cur_idx);
+                    __m512i bits  = Ops64::sllv(static_cast<uint8_t>(_bzhi_u32(0xFFu, chunk_cnt)), ones, idxlo);
+                    if constexpr (BATCH > 8)
+                    {
+                        uint8_t hi_mask = static_cast<uint8_t>(_bzhi_u32(0xFFu, chunk_cnt > 8 ? chunk_cnt - 8 : 0u));
+                        __m512i idxhi = Ops64::cvtepu32(Avx512Ops<4>::alignr_left(cur_idx, Ops64::zero(), std::cw<8>));
+                        __m512i bhi     = Ops64::sllv(hi_mask, ones, idxhi);
+                        bits            = Ops64::bit_or(bits, bhi);
+                    }
+                    return Ops64::reduce_or(bits);
+                }();
+
+                dst.template scatter_lanes<Sorted>(chunk_cnt, cur_idx, chunk_bits, Overloaded
+                {
+                    [&]<size_t DstCol>(std::true_type, uint32_t lane_mask) -> __m512i
+                    {
+                        constexpr size_t S = SRC_MAP[DstCol];
+                        if constexpr (S < NUM_SRC)
+                        {
+                            using Tr      = RegTraits<ElemTs...[S]>;
+                            const auto *p = reinterpret_cast<const std::byte *>(self.template column<S>().regs) + cur_off * sizeof(ElemTs...[S]);
+                            return Tr::loadu(static_cast<typename Tr::MaskT>(lane_mask), p);
+                        }
+                        else
+                        {
+                            return gens...[S - NUM_SRC](cur_off, lane_mask);
+                        }
+                    },
+                    [&]<size_t DstCol>(uint32_t i)
+                    {
+                        constexpr size_t S = SRC_MAP[DstCol];
+                        if constexpr (S < NUM_SRC)
+                            return std::move(self.template column<S>().get(cur_off + i));
+                        else
+                            return gens...[S - NUM_SRC](cur_off + i);
+                    }
+                });
+
+                cur_off += chunk_cnt;
+                rem_cnt -= chunk_cnt;
+                if constexpr (BATCH < 16)
+                    cur_idx = Avx512Ops<4>::alignr_left(cur_idx, Avx512Ops<4>::zero(), std::cw<BATCH>);
+            } while (rem_cnt != 0);
+        }
     }
+
+    template <size_t... SrcCols, typename DstLoc, uint32_t DstCap, ColumnElem... DstTs, typename... Gens>
+        requires ((sizeof...(SrcCols) == 0 && sizeof...(Gens) == 0 && (std::same_as<ElemTs, DstTs> && ...)) ||
+                  (sizeof...(SrcCols) == sizeof...(DstTs) &&
+                   sizeof...(Gens) == (0uz + ... + (SrcCols >= sizeof...(ElemTs) ? 1uz : 0uz)) &&
+                   ((SrcCols >= sizeof...(ElemTs) || std::same_as<ElemTs...[std::min<size_t>(SrcCols, sizeof...(ElemTs) - 1)], DstTs>) && ...)))
+    void scatter_to(this auto &&self, BasicMaskedArray<DstLoc, DstCap, DstTs...> &dst, uint32_t src_offset, uint32_t count, __m512i vidx, Gens &&...gens)
+    {
+        std::forward<decltype(self)>(self).template scatter_to_impl<false, SrcCols...>(
+            dst, src_offset, count, vidx, std::forward<Gens>(gens)...);
+    }
+
+    template <size_t... SrcCols, typename DstLoc, uint32_t DstCap, ColumnElem... DstTs, typename... Gens>
+        requires ((sizeof...(SrcCols) == 0 && sizeof...(Gens) == 0 && (std::same_as<ElemTs, DstTs> && ...)) ||
+                  (sizeof...(SrcCols) == sizeof...(DstTs) &&
+                   sizeof...(Gens) == (0uz + ... + (SrcCols >= sizeof...(ElemTs) ? 1uz : 0uz)) &&
+                   ((SrcCols >= sizeof...(ElemTs) || std::same_as<ElemTs...[std::min<size_t>(SrcCols, sizeof...(ElemTs) - 1)], DstTs>) && ...)))
+    void expand_to(this auto &&self, BasicMaskedArray<DstLoc, DstCap, DstTs...> &dst, uint32_t src_offset, uint32_t count, __m512i vidx, Gens &&...gens)
+    {
+        std::forward<decltype(self)>(self).template scatter_to_impl<true, SrcCols...>(
+            dst, src_offset, count, vidx, std::forward<Gens>(gens)...);
+    }
+
+
 };
 
 

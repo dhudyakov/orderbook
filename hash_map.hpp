@@ -70,13 +70,16 @@ class SimdBucketHashMap
         else
             h = static_cast<uint32_t>(to_bits(key)) * 0x9E3779B9U;
 
-        return (h % NUM_GROUPS) * KEY_LANES;
+        if constexpr (std::has_single_bit(NUM_GROUPS))
+            return (h & (NUM_GROUPS - 1u)) * KEY_LANES;
+        else if constexpr (sizeof(RawKey) == 2)
+            return ((uint32_t{h} * NUM_GROUPS) >> 16) * KEY_LANES;
+        else
+            return static_cast<uint32_t>((uint64_t{h} * NUM_GROUPS) >> 32) * KEY_LANES;
     }
 
-
     static __m512i hash_group_simd(__m512i vkeys) noexcept
-        requires (NUM_GROUPS * KEY_LANES <= std::numeric_limits<RawKey>::max()) &&
-                 (std::has_single_bit(NUM_GROUPS) || (NUM_GROUPS <= (1u << 31)))
+        requires (NUM_GROUPS * KEY_LANES <= std::numeric_limits<RawKey>::max())
     {
         if constexpr (NUM_GROUPS == 1)
         {
@@ -94,24 +97,19 @@ class SimdBucketHashMap
             }
             else
             {
-                __m512i vh32             = Ops64::srli(vh, 32);
-                constexpr uint32_t L     = std::bit_width(NUM_GROUPS - 1u);
-                constexpr uint64_t MAGIC = ((1ULL << (32u + L)) + NUM_GROUPS - 1ULL) / NUM_GROUPS;
-                constexpr uint32_t M_LO  = static_cast<uint32_t>(MAGIC);
-                __m512i vt               = Ops64::srli(_mm512_mul_epu32(vh32, Ops64::set(M_LO)), 32);
-                __m512i vq               = Ops64::srli(Ops64::add(vt, Ops64::srli(Ops64::sub(vh32, vt), 1)), L - 1u);
-                __m512i vrem             = Ops64::sub(vh32, Ops64::mullo(vq, Ops64::set(uint64_t{NUM_GROUPS})));
-                return Ops64::slli(vrem, std::countr_zero(KEY_LANES));
+                __m512i vh32  = Ops64::srli(vh, 32);
+                __m512i vprod = _mm512_mul_epu32(vh32, Ops64::set(uint64_t{NUM_GROUPS}));
+                return Ops64::slli(Ops64::srli(vprod, 32), std::countr_zero(KEY_LANES));
             }
         }
         else
         {
-            using Ops32      = Avx512Ops<4>;
+            using Ops32 = Avx512Ops<4>;
 
             if constexpr (sizeof(RawKey) == 4)
             {
                 using Ops64 = Avx512Ops<8>;
-                __m512i vh = Ops32::mullo(vkeys, Ops32::set(0x9E3779B9U));
+                __m512i vh  = Ops32::mullo(vkeys, Ops32::set(0x9E3779B9U));
 
                 if constexpr (std::has_single_bit(NUM_GROUPS))
                 {
@@ -120,21 +118,12 @@ class SimdBucketHashMap
                 }
                 else
                 {
-                    constexpr uint32_t L     = std::bit_width(NUM_GROUPS - 1u);
-                    constexpr uint64_t MAGIC = ((1ULL << (32u + L)) + NUM_GROUPS - 1ULL) / NUM_GROUPS;
-                    constexpr uint32_t M_LO  = static_cast<uint32_t>(MAGIC);
-                    const __m512i vm         = Ops32::set(M_LO);
-
-                    __m512i teven = Ops64::srli(_mm512_mul_epu32(vh, vm), 32);
-                    __m512i qeven = Ops32::srli(Ops32::add(teven, Ops32::srli(Ops32::sub(vh, teven), 1)), L - 1u);
-
-                    __m512i vodd  = Ops64::srli(vh, 32);
-                    __m512i todd  = _mm512_mul_epu32(vodd, vm);
-                    __m512i qodd  = Ops32::srli(Ops32::add(todd, Ops32::srli(Ops32::sub(vh, todd), 1)), L - 1u);
-
-                    __m512i vquot = Ops32::blend(0xAAAAu, qeven, qodd);
-                    __m512i vrem  = Ops32::sub(vh, Ops32::mullo(vquot, Ops32::set(NUM_GROUPS)));
-                    return Ops32::slli(vrem, std::countr_zero(KEY_LANES));                }
+                    const __m512i vng = Ops64::set(uint64_t{NUM_GROUPS});
+                    __m512i peven     = Ops64::srli(_mm512_mul_epu32(vh, vng), 32);
+                    __m512i podd      = _mm512_mul_epu32(Ops64::srli(vh, 32), vng);
+                    __m512i vgroup    = Ops32::blend(0xAAAAu, peven, podd);
+                    return Ops32::slli(vgroup, std::countr_zero(KEY_LANES));
+                }
             }
             else if constexpr (sizeof(RawKey) == 2)
             {
@@ -148,13 +137,8 @@ class SimdBucketHashMap
                 }
                 else
                 {
-                    constexpr uint32_t L     = std::bit_width(NUM_GROUPS - 1u);
-                    constexpr uint32_t MAGIC = ((1u << (16u + L)) + NUM_GROUPS - 1u) / NUM_GROUPS;
-                    constexpr uint16_t M_LO  = static_cast<uint16_t>(MAGIC);
-                    __m512i vt               = _mm512_mulhi_epu16(vh, Ops16::set(M_LO));
-                    __m512i vq               = Ops16::srli(Ops16::add(vt, Ops16::srli(Ops16::sub(vh, vt), 1)), L - 1u);
-                    __m512i vrem             = Ops16::sub(vh, Ops16::mullo(vq, Ops16::set(static_cast<uint16_t>(NUM_GROUPS))));
-                    return Ops16::slli(vrem, std::countr_zero(KEY_LANES));
+                    __m512i vgroup = _mm512_mulhi_epu16(vh, Ops16::set(static_cast<uint16_t>(NUM_GROUPS)));
+                    return Ops16::slli(vgroup, std::countr_zero(KEY_LANES));
                 }
             }
             else if constexpr (sizeof(RawKey) == 1)
@@ -167,7 +151,10 @@ class SimdBucketHashMap
                     for (uint32_t i = 0; i < 64; ++i)
                     {
                         uint32_t h32 = (Offset + i) * 0x9E3779B9U;
-                        tbl[i]       = static_cast<uint8_t>((h32 % NUM_GROUPS) * KEY_LANES);
+                        uint32_t grp = std::has_single_bit(NUM_GROUPS)
+                                         ? (h32 & (NUM_GROUPS - 1u))
+                                         : static_cast<uint32_t>((uint64_t{h32} * NUM_GROUPS) >> 32);
+                        tbl[i]       = static_cast<uint8_t>(grp * KEY_LANES);
                     }
                     return std::bit_cast<__m512i>(tbl);
                 };
@@ -202,12 +189,18 @@ class SimdBucketHashMap
         return Tr::load(&keys[group]);
     }
 
-    static constexpr uint32_t next_group(uint32_t g) noexcept
+    template <uint32_t STEP >
+    static constexpr uint32_t next_slot(uint32_t idx) noexcept
     {
         if constexpr (std::has_single_bit(ACTUAL_CAP))
-            return (g + KEY_LANES) & (ACTUAL_CAP - 1u);
+        {
+            return (idx + STEP) & (ACTUAL_CAP - 1u);
+        }
         else
-            return (g + KEY_LANES == ACTUAL_CAP) ? 0u : (g + KEY_LANES);
+        {
+            uint32_t next = idx + STEP;
+            return next & -uint32_t(next != ACTUAL_CAP);
+        }
     }
 
     template <typename Fn>
@@ -251,7 +244,7 @@ class SimdBucketHashMap
                 return false;
             }
 
-            group = next_group(group);
+            group = next_slot<KEY_LANES>(group);
             cur_dist += KEY_LANES;
             if (cur_dist >= ACTUAL_CAP) [[unlikely]]
                 return false;
@@ -323,7 +316,6 @@ public:
                 }
             }
 
-
             if (empty_mask != 0)
             {
                 uint32_t slot = group + std::countr_zero(empty_mask);
@@ -344,7 +336,7 @@ public:
                 return res;
             }
 
-            group = next_group(group);
+            group = next_slot<KEY_LANES>(group);
             cur_dist += KEY_LANES;
             if (cur_dist >= ACTUAL_CAP) [[unlikely]]
             {
@@ -371,13 +363,13 @@ public:
         ++count;
 
         KeyT cur_k   = key;
-        ValueT cur_v = [&] {
+        ValueT cur_v = [&] 
+        {
             if constexpr (is_template<decltype(res), std::optional>)
                 return *res;
             else
                 return res;
         }();
-
 
         auto block_empty_mask = [&](uint32_t b, uint64_t act_64) noexcept -> uint64_t
         {
@@ -385,7 +377,7 @@ public:
             {
                 constexpr uint32_t R_OFF = r * KEY_LANES;
                 uint32_t g               = b + R_OFF;
-                if (MaskT act = _bextr_u64(act_64, R_OFF, KEY_LANES); act != 0)
+                if (auto act = static_cast<MaskT>(act_64 >> R_OFF); act != 0)
                 {
                     MaskT em = Tr::cmpeq(load_group(g), vempty) & act;
                     if (em != 0)
@@ -395,63 +387,73 @@ public:
             return 0;
         };
 
-        auto shift_block = []<typename ElemT, size_t N>(auto reg_lanes, ElemT (&arr)[N], uint32_t b, uint32_t pos, uint32_t end, ElemT fill) noexcept -> ElemT
-            requires (BLOCK_LANES % reg_lanes == 0)
+        auto shift_block = [&](uint32_t b, uint32_t pos, uint32_t end, KeyT k_in, ValueT v_in) noexcept -> std::pair<KeyT, ValueT> 
         {
-            [[assume(b < N && (b % BLOCK_LANES) == 0 && pos <= end && end < BLOCK_LANES)]];
-            constexpr uint32_t NUM_REGS = BLOCK_LANES / reg_lanes;
+            [[assume(b < ACTUAL_CAP && (b % BLOCK_LANES) == 0 && pos <= end && end < BLOCK_LANES)]];
 
-            auto [target_reg, lane] = div_rem(pos, reg_lanes);
-            uint32_t last_reg       = end / reg_lanes;
-            [[assume(target_reg <= last_reg && last_reg < NUM_REGS)]];
+            KeyT evicted_k   = keys[b + end];
+            ValueT evicted_v = std::move(values[b + end]);
 
-            ElemT evicted = std::move(arr[b + end]);
-            if constexpr (SimdRegElem<ElemT, reg_lanes>)
+            uint64_t full_mask = _bzhi_u64((UINT64_MAX << 1) << pos, end + 1u);
+
+            auto simd_shift = [&]<uint32_t REG_LANES>(auto * __restrict arr) noexcept 
             {
-                using ETr        = RegTraits<ElemT>;
-                uint32_t cur_grp = b + last_reg * reg_lanes;
-                __m512i cur      = ETr::load(&arr[cur_grp]);
-                uint64_t mask    = _bzhi_u64(UINT64_MAX, end - last_reg * reg_lanes + 1u);
+                using ETr                   = RegTraits<std::remove_pointer_t<decltype(arr)>>;
+                using MaskT                 = typename ETr::MaskT;
+                constexpr uint32_t NUM_REGS = BLOCK_LANES / REG_LANES;
+                auto *dst                   = &arr[b + (NUM_REGS - 1u) * REG_LANES];
+                __m512i cur                 = ETr::load(dst);
 
-                for (uint32_t r = last_reg; r > target_reg; --r)
+                template for (constexpr uint32_t I : std::views::iota(0u, NUM_REGS - 1u))
                 {
-                    __m512i prev = ETr::load(&arr[cur_grp - reg_lanes]);
-                    ETr::store(&arr[cur_grp], ETr::alignr_right1(cur, mask, prev));
-                    cur      = prev;
-                    cur_grp -= reg_lanes;
-                    mask     = UINT64_MAX;
+                    constexpr uint32_t R = NUM_REGS - 1u - I;
+                    auto m               = static_cast<MaskT>(full_mask >> (R * REG_LANES));
+                    __m512i prev         = ETr::load(dst - REG_LANES);
+                    ETr::store(dst, ETr::alignr_right1(cur, m, prev));
+                    cur = prev;
+                    dst -= REG_LANES;
                 }
 
-                ETr::store(&arr[cur_grp], ETr::set_lane(ETr::alignr_right1(cur, mask & (~1ULL << lane), cur), lane, to_bits(fill)));
+                auto first_m = static_cast<MaskT>(full_mask);
+                ETr::store(dst, ETr::alignr_right1(cur, first_m, cur));
+            };
+
+            simd_shift.template operator()<KEY_LANES>(keys);
+
+            if constexpr (SimdRegElem<ValueT, VAL_LANES>)
+            {
+                simd_shift.template operator()<VAL_LANES>(values);
             }
             else
             {
-                [[assume(end - pos < BLOCK_LANES)]];
-                for (uint32_t i = end; i > pos; --i)
-                    arr[b + i] = std::move(arr[b + i - 1u]);
-                arr[b + pos] = std::move(fill);
+                uint32_t end = 63u - std::countl_zero(full_mask | (1ULL << pos));
+                std::move_backward(&values[b + pos], &values[b + end], &values[b + end + 1u]);
             }
-            return evicted;
+
+            keys[b + pos]   = k_in;
+            values[b + pos] = std::move(v_in);
+
+            return {evicted_k, std::move(evicted_v)};
         };
+
         const uint32_t start_idx = group + lane;
-        auto [blk, block_lane] = align_split(start_idx, BLOCK_LANES);
-        uint64_t act_64 = _bzhi_u64(UINT64_MAX, BLOCK_LANES) ^ _bzhi_u64(UINT64_MAX, block_lane);
+        auto [blk, block_lane]   = align_split(start_idx, BLOCK_LANES);
+        const uint64_t blk_mask  = _bzhi_u64(UINT64_MAX, BLOCK_LANES);
+        uint64_t act_64          = blk_mask ^ _bzhi_u64(UINT64_MAX, block_lane + 1u);
 
         while (true)
         {
-            uint64_t em  = block_empty_mask(blk, act_64);
-            uint32_t ng  = (blk + BLOCK_LANES < ACTUAL_CAP) ? (blk + BLOCK_LANES) : 0u;
-            uint32_t end = em ? std::countr_zero(em) : (BLOCK_LANES - 1u);
-
-            cur_k = shift_block(std::cw<KEY_LANES>, keys,   blk, block_lane, end, cur_k);
-            cur_v = shift_block(std::cw<VAL_LANES>, values, blk, block_lane, end, std::move(cur_v));
-
+            uint64_t em = block_empty_mask(blk, act_64);
             if (em != 0) [[likely]]
+            {
+                shift_block(blk, block_lane, std::countr_zero(em), cur_k, std::move(cur_v));
                 return res;
+            }
 
-            blk        = ng;
+            std::tie(cur_k, cur_v) = shift_block(blk, block_lane, BLOCK_LANES - 1u, cur_k, std::move(cur_v));
+            blk        = next_slot<BLOCK_LANES>(blk);
             block_lane = 0u;
-            act_64     = _bzhi_u64(UINT64_MAX, BLOCK_LANES);
+            act_64     = blk_mask;
         }
     }
 
@@ -500,7 +502,7 @@ public:
             if (cur_dist > 0 && Tr::cmplt(probe_dist_simd(vkeys, group), Tr::set(static_cast<RawKey>(cur_dist))) != 0)
                 return false;
 
-            group = next_group(group);
+            group = next_slot<KEY_LANES>(group);
             cur_dist += KEY_LANES;
             if (cur_dist >= ACTUAL_CAP) [[unlikely]]
                 return false;
@@ -512,7 +514,7 @@ public:
             {
                 constexpr uint32_t R_OFF = r * KEY_LANES;
                 uint32_t g               = b + R_OFF;
-                if (MaskT act = _bextr_u64(act_64, R_OFF, KEY_LANES); act != 0)
+                if (auto act = static_cast<MaskT>(act_64 >> R_OFF); act != 0)
                 {
                     __m512i vk = load_group(g);
                     if (MaskT s = (Tr::cmpeq(vk, vempty) | (Tr::cmpeq(hash_group_simd(vk), Tr::set(static_cast<RawKey>(g))) & 1u)) & act; s != 0)
@@ -523,75 +525,83 @@ public:
         };
 
 
-        auto shift_block = []<typename ElemT, size_t N>(auto reg_lanes, ElemT (&arr)[N], uint32_t b, uint32_t pos, uint32_t end, ElemT fill) noexcept -> ElemT
-            requires (BLOCK_LANES % reg_lanes == 0)
+        auto shift_block = [&](uint32_t b, uint32_t lane_idx, uint32_t end, KeyT key_fill, ValueT val_fill) noexcept 
         {
-            [[assume(b < N && (b % BLOCK_LANES) == 0 && pos < end && end <= BLOCK_LANES)]];
-            constexpr uint32_t NUM_REGS = BLOCK_LANES / reg_lanes;
+            uint64_t full_mask = _bzhi_u64(UINT64_MAX << lane_idx, end - 1u);
 
-            auto [target_reg, lane] = div_rem(pos, reg_lanes);
-            uint32_t last_reg       = (end - 1u) / reg_lanes;
-            [[assume(target_reg <= last_reg && last_reg < NUM_REGS)]];
-
-            ElemT evicted = std::move(arr[b + pos]);
-            if constexpr (SimdRegElem<ElemT, reg_lanes>)
+            auto simd_shift = [&]<uint32_t REG_LANES>(auto * __restrict arr) noexcept 
             {
-                using ETr        = RegTraits<ElemT>;
-                uint32_t cur_grp = b + target_reg * reg_lanes;
-                __m512i cur      = ETr::load(&arr[cur_grp]);
-                uint64_t mask    = UINT64_MAX << lane;
+                using ETr                   = RegTraits<std::remove_pointer_t<decltype(arr)>>;
+                using MaskT                 = typename ETr::MaskT;
+                constexpr uint32_t NUM_REGS = BLOCK_LANES / REG_LANES;
+                auto *dst                   = &arr[b];
+                __m512i cur                 = ETr::load(dst);
 
-                for (uint32_t r = target_reg; r < last_reg; ++r)
+                template for (constexpr uint32_t R : std::views::iota(0u, NUM_REGS - 1u))
                 {
-                    __m512i next = ETr::load(&arr[cur_grp + reg_lanes]);
-                    ETr::store(&arr[cur_grp], ETr::alignr_left1(cur, mask, next));
-                    cur      = next;
-                    cur_grp += reg_lanes;
-                    mask     = UINT64_MAX;
+                    auto m       = static_cast<MaskT>(full_mask >> (R * REG_LANES));
+                    __m512i next = ETr::load(dst + REG_LANES);
+                    ETr::store(dst, ETr::alignr_left1(cur, m, next));
+                    cur = next;
+                    dst += REG_LANES;
                 }
 
-                uint32_t last_end = end - last_reg * reg_lanes;
-                ETr::store(&arr[cur_grp], ETr::set_lane(ETr::alignr_left1(cur, _bzhi_u64(mask, last_end), cur), last_end - 1u, to_bits(fill)));
+                auto last_m = static_cast<MaskT>(full_mask >> ((NUM_REGS - 1u) * REG_LANES));
+                ETr::store(dst, ETr::alignr_left1(cur, last_m, cur));
+            };
+
+            simd_shift.template operator()<KEY_LANES>(keys);
+
+            if constexpr (SimdRegElem<ValueT, VAL_LANES>)
+            {
+                simd_shift.template operator()<VAL_LANES>(values);
             }
             else
             {
-                [[assume(end - pos - 1 < BLOCK_LANES)]];
-                for (uint32_t i = pos + 1; i < end; ++i)
-                    arr[b + i - 1] = std::move(arr[b + i]);
-                arr[b + end - 1] = std::move(fill);
+                std::move(&values[b + lane_idx + 1u], &values[b + end], &values[b + lane_idx]);
             }
-            return evicted;
+
+            keys[b + end - 1u]   = std::move(key_fill);
+            values[b + end - 1u] = std::move(val_fill);
         };
 
         const uint32_t start_idx = group + lane;
-        auto [blk, block_lane] = align_split(start_idx, BLOCK_LANES);
-        uint64_t act_64 = _bzhi_u64(UINT64_MAX, BLOCK_LANES) ^ _bzhi_u64(UINT64_MAX, block_lane + 1u);
-        uint64_t stop = block_stop_mask(blk, act_64);
+        auto [blk, block_lane]   = align_split(start_idx, BLOCK_LANES);
+        const uint64_t blk_mask  = _bzhi_u64(UINT64_MAX, BLOCK_LANES);
+        uint64_t act_64          = blk_mask ^ _bzhi_u64(UINT64_MAX, block_lane + 1u);        
+        uint32_t end             = BLOCK_LANES;
 
-        while (true)
+        if (uint64_t stop = block_stop_mask(blk, act_64); stop != 0) [[likely]]
         {
-            uint32_t end       = stop ? std::countr_zero(stop) : BLOCK_LANES;
-            uint32_t ng        = (blk + BLOCK_LANES < ACTUAL_CAP) ? (blk + BLOCK_LANES) : 0u;
-            uint32_t rem       = start_idx - ng;
-            uint64_t wrap_bit  = (rem < BLOCK_LANES) ? (1ULL << align_down(rem, KEY_LANES)) : 0ULL;
-            uint64_t next_stop = 0;
-
-            if ((stop != 0) || (_bextr_u64(next_stop = block_stop_mask(ng, UINT64_MAX) | wrap_bit, 0, 1) != 0)) [[likely]]
+            end = std::countr_zero(stop);
+        }
+        else
+        {
+            while (true)
             {
-                shift_block(std::cw<KEY_LANES>, keys,   blk, block_lane, end, EMPTY_KEY);
-                shift_block(std::cw<VAL_LANES>, values, blk, block_lane, end, ValueT{});
-                --count;
-                return true;
+                uint32_t ng        = next_slot<BLOCK_LANES>(blk);
+                uint32_t rem       = start_idx - ng;
+                uint64_t wrap_bit  = uint64_t(rem < BLOCK_LANES) << (align_down(rem, KEY_LANES) & 63u);
+                uint64_t next_stop = block_stop_mask(ng, blk_mask) | wrap_bit;
+
+                if ((next_stop & 1ULL) != 0)
+                    break;
+
+                shift_block(blk, block_lane, BLOCK_LANES, keys[ng], std::move(values[ng]));
+                blk        = ng;
+                block_lane = 0u;
+
+                if (next_stop != 0)
+                {
+                    end = std::countr_zero(next_stop);
+                    break;
+                }
             }
-
-            shift_block(std::cw<KEY_LANES>, keys,   blk, block_lane, end, keys[ng]);
-            shift_block(std::cw<VAL_LANES>, values, blk, block_lane, end, std::move(values[ng]));
-
-            blk        = ng;
-            stop       = next_stop;
-            block_lane = 0u;
         }
 
+        shift_block(blk, block_lane, end, EMPTY_KEY, ValueT{});
+        --count;
+        return true;
     }
 
     bool erase(KeyT key) noexcept

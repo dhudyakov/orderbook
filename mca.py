@@ -270,34 +270,53 @@ def run_l3_match_mca():
 
 def run_hashmap_mca():
     # --- SimdBucketHashMap<uint64_t, uint64_t, 65536> (1-reg key, 1-reg val) ---
-    run_mca("HashMap<u64,u64>::find (1-group hit)",                 "inspect_hashmap_find(",     0x2)
-    run_mca("HashMap<u64,u64>::find (2-group hit, 1 collision)",    "inspect_hashmap_find(",     0x10)
-    run_mca("HashMap<u64,u64>::find (1-group empty miss)",          "inspect_hashmap_find(",     0x4)
-    run_mca("HashMap<u64,u64>::find (2-group probe_dist miss)",     "inspect_hashmap_find(",     0xc0)
+    run_mca("HashMap<u64,u64>::find (1-group hit)",                 "inspect_hashmap_find(",         0x2)
+    run_mca("HashMap<u64,u64>::find (2-group hit, 1 collision)",    "inspect_hashmap_find(",         0x10)
+    run_mca("HashMap<u64,u64>::find (1-group empty miss)",          "inspect_hashmap_find(",         0x4)
+    run_mca("HashMap<u64,u64>::find (2-group probe_dist miss)",     "inspect_hashmap_find(",         0xc0)
 
-    run_mca("HashMap<u64,u64>::insert (1-group clean empty)",       "inspect_hashmap_insert(",   0xc)
-    run_mca("HashMap<u64,u64>::insert (2-group clean empty)",       "inspect_hashmap_insert(",   0xc4)
-    run_mca("HashMap<u64,u64>::insert (1-block intra-shift)",       "inspect_hashmap_insert(",   0x604)
-    run_mca("HashMap<u64,u64>::insert (2-block cross-shift)",       "inspect_hashmap_insert(",   0x3204)
+    run_mca("HashMap<u64,u64>::insert (1-group clean empty)",       "inspect_hashmap_insert(",       0xc)
+    run_mca("HashMap<u64,u64>::insert (2-group clean empty)",       "inspect_hashmap_insert(",       0xc4)
+    run_mca("HashMap<u64,u64>::insert (1-block intra-shift)",       "inspect_hashmap_insert(",       0x604)
+    run_mca("HashMap<u64,u64>::insert (2-block cross-shift)",       "inspect_hashmap_insert(",       0x3204)
 
-    run_mca("HashMap<u64,u64>::erase (2-group probe_dist miss)",    "inspect_hashmap_erase(",    0x8a)
-    run_mca("HashMap<u64,u64>::erase (1-block intra-shift)",        "inspect_hashmap_erase(",    0x0)
-    run_mca("HashMap<u64,u64>::erase (2-block cross-shift)",        "inspect_hashmap_erase(",    0x18)
+    run_mca("HashMap<u64,u64>::erase (2-group probe_dist miss)",    "inspect_hashmap_erase(",        0x9a)
+    run_mca("HashMap<u64,u64>::erase (1-block intra-shift)",        "inspect_hashmap_erase(",        0x0)
+    run_mca("HashMap<u64,u64>::erase (2-block cross-shift)",        "inspect_hashmap_erase(",        0x18)
 
     # --- SimdBucketHashMap<uint32_t, uint64_t, 65536> (1-reg u32 key, 2-reg u64 val) ---
-    run_mca("HashMap<u32,u64>::find (1-group hit)",                 "inspect_hashmap32_find(",   0x2)
-    run_mca("HashMap<u32,u64>::find (2-group hit, 1 collision)",    "inspect_hashmap32_find(",   0x10)
-    run_mca("HashMap<u32,u64>::find (1-group empty miss)",          "inspect_hashmap32_find(",   0x4)
-    run_mca("HashMap<u32,u64>::find (2-group probe_dist miss)",     "inspect_hashmap32_find(",   0xc0)
+    run_mca("HashMap<u32,u64>::find (1-group hit)",                 "inspect_hashmap32_find(",       0x2)
+    run_mca("HashMap<u32,u64>::find (2-group hit, 1 collision)",    "inspect_hashmap32_find(",       0x10)
+    run_mca("HashMap<u32,u64>::find (1-group empty miss)",          "inspect_hashmap32_find(",       0x4)
+    run_mca("HashMap<u32,u64>::find (2-group probe_dist miss)",     "inspect_hashmap32_find(",       0xc0)
 
-    run_mca("HashMap<u32,u64>::insert (1-group clean empty)",       "inspect_hashmap32_insert(", 0xc)
-    run_mca("HashMap<u32,u64>::insert (2-group clean empty)",       "inspect_hashmap32_insert(", 0xc4)
-    run_mca("HashMap<u32,u64>::insert (1-block intra-shift)",       "inspect_hashmap32_insert(", 0xa04)
-    run_mca("HashMap<u32,u64>::insert (2-block cross-shift)",       "inspect_hashmap32_insert(", 0x14004)
+    run_mca("HashMap<u32,u64>::insert (1-group clean empty)",       "inspect_hashmap32_insert(",     0xc)
+    run_mca("HashMap<u32,u64>::insert (2-group clean empty)",       "inspect_hashmap32_insert(",     0xc4)
+    run_mca("HashMap<u32,u64>::insert (1-block intra-shift)",       "inspect_hashmap32_insert(",     0xa04)
+    run_mca("HashMap<u32,u64>::insert (2-block cross-shift)",       "inspect_hashmap32_insert(",     0x14004)
 
-    run_mca("HashMap<u32,u64>::erase (2-group probe_dist miss)",    "inspect_hashmap32_erase(",  0x10a)
-    run_mca("HashMap<u32,u64>::erase (1-block intra-shift)",        "inspect_hashmap32_erase(",  0x0)
-    run_mca("HashMap<u32,u64>::erase (2-block cross-shift)",        "inspect_hashmap32_erase(",  0x8)
+    run_mca("HashMap<u32,u64>::erase (2-group probe_dist miss)",    "inspect_hashmap32_erase(",      0x9a)
+    run_mca("HashMap<u32,u64>::erase (1-block intra-shift)",        "inspect_hashmap32_erase(",      0x0)
+    run_mca("HashMap<u32,u64>::erase (2-block cross-shift)",        "inspect_hashmap32_erase(",      0x8)
+
+    # --- Non-power-of-two NUM_GROUPS (Lemire fastrange: 8191 & 4095 groups) ---
+    run_mca("HashMapNP2<u64,u64>::find (1-group hit)",              "inspect_hashmap_np2_find(",     0x2)
+    run_mca("HashMapNP2<u64,u64>::find (2-group probe_dist miss)",  "inspect_hashmap_np2_find(",     0x190)
+    run_mca("HashMapNP2<u64,u64>::insert (1-block intra-shift)",    "inspect_hashmap_np2_insert(",   0xc14)
+    run_mca("HashMapNP2<u64,u64>::erase (2-group probe_dist miss)", "inspect_hashmap_np2_erase(",    0x13a)
+    run_mca("HashMapNP2<u64,u64>::erase (1-block intra-shift)",     "inspect_hashmap_np2_erase(",    0x4)
+    run_mca("HashMapNP2<u64,u64>::erase (2-block cross-shift)",     "inspect_hashmap_np2_erase(",    0x0)
+
+    run_mca("HashMapNP2<u32,u64>::find (1-group hit)",              "inspect_hashmap32_np2_find(",   0x2)
+    run_mca("HashMapNP2<u32,u64>::find (2-group probe_dist miss)",  "inspect_hashmap32_np2_find(",   0x190)
+    run_mca("HashMapNP2<u32,u64>::insert (1-block intra-shift)",    "inspect_hashmap32_np2_insert(", 0x1414)
+    run_mca("HashMapNP2<u32,u64>::erase (2-group probe_dist miss)", "inspect_hashmap32_np2_erase(",  0x13a)
+    run_mca("HashMapNP2<u32,u64>::erase (1-block intra-shift)",     "inspect_hashmap32_np2_erase(",  0x4)
+    run_mca("HashMapNP2<u32,u64>::erase (2-block cross-shift)",     "inspect_hashmap32_np2_erase(",  0x0)
+
+
+
+
 
 def run_slab_mca():
     # --- Slab<int, uint64_t, 65536> (SLOT_COUNT = 8160, 2-tier 512-bit CacheLineMask) ---

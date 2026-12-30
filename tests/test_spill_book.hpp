@@ -1,11 +1,32 @@
 #pragma once
 
+#include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <map>
-#include <random>
 #include <print>
+#include <random>
 
 #include "../spill_book.hpp"
+
+namespace test_sb
+{
+
+struct QuoteData32
+{
+    uint32_t qty;
+    bool operator==(const QuoteData32 &) const = default;
+    static QuoteData32 make(uint32_t seed) noexcept { return {seed}; }
+};
+
+struct QuoteData64
+{
+    uint32_t qty;
+    uint32_t order_count;
+    bool operator==(const QuoteData64 &) const = default;
+    static QuoteData64 make(uint32_t seed) noexcept { return {seed, 1 + (seed % 9)}; }
+};
+
 
 template <typename PriceT, PriceT TICK_SIZE = 1, typename LevelData, typename Compare>
 void test_spill_book_suite(const char *label)
@@ -23,7 +44,11 @@ void test_spill_book_suite(const char *label)
 
     auto make_data = [](uint32_t seed) -> LevelData
     {
-        if constexpr (sizeof(LevelData) == 4)
+        if constexpr (sizeof(LevelData) == 1)
+            return static_cast<LevelData>(1 + (seed % 250));
+        else if constexpr (sizeof(LevelData) == 2)
+            return static_cast<LevelData>(1 + (seed % 60000));
+        else if constexpr (sizeof(LevelData) == 4)
             return QuoteData32{seed};
         else
             return QuoteData64{seed, 1 + (seed % 7)};
@@ -43,31 +68,32 @@ void test_spill_book_suite(const char *label)
     for (uint32_t i = 0; i < 600; ++i)
     {
         PriceT p = static_cast<PriceT>((64 + (rng() % 4096)) * TICK_SIZE);
-        LevelData d = make_data(10 + i);
-        book.add_level(p, d);
+        uint32_t seed = 10 + i;
+        LevelData d = make_data(seed);
+        if constexpr (std::is_same_v<LevelData, QuoteData64>)
+            book.add_level(p, uint64_t{seed}, uint64_t{1 + (seed % 7)});
+        else
+            book.add_level(p, d);
         ref_insert(p, d);
 
         assert(!book.empty());
         assert(book.best_price() == expected_best_price());
     }
 
-    // 2. No-op update_level / remove_level on missing slots inside active buckets + in-place update_level
+    // 2. No-op update_level / remove_level on missing slots + in-place update_level
     {
         book.remove_level(static_cast<PriceT>(63 * TICK_SIZE));
-        book.update_level(static_cast<PriceT>(63 * TICK_SIZE), [&](LevelData &) noexcept -> bool
+        book.update_level(static_cast<PriceT>(63 * TICK_SIZE), [&](LevelData &) noexcept
         {
             assert(false && "update_level must not invoke callback on missing bucket");
-            return false;
         });
-
 
         auto &first_bucket = ref.begin()->second;
         PriceT active_p = first_bucket.begin()->first;
         LevelData updated = make_data(77777);
-        book.update_level(active_p, [&](LevelData &cur) noexcept -> bool
+        book.update_level(active_p, [&](LevelData &cur) noexcept
         {
             cur = updated;
-            return true;
         });
         first_bucket[active_p] = updated;
         assert(book.best_price() == expected_best_price());
@@ -109,7 +135,7 @@ void test_spill_book_suite(const char *label)
         assert(book.best_price() == expected_best_price());
     }
 
-    // 3. Single-bucket push_front (new front bucket + second push_front merging into the same bucket)
+    // 3. Full-batch push_front (COUNT == BATCH_LANES) + second push_front merging into same bucket
     {
         MaskedArray<32, PriceT, LevelData> src;
 
@@ -118,12 +144,15 @@ void test_spill_book_suite(const char *label)
                                       : static_cast<PriceT>(ref.begin()->first + 2)) << 6;
         PriceT front_base = static_cast<PriceT>(front_bid_ticks * TICK_SIZE);
 
-        constexpr uint32_t SRC_OFFSET = 5;
-        constexpr uint32_t COUNT = 4;
+        constexpr uint32_t SRC_OFFSET = 3;
+        constexpr uint32_t COUNT = LANES;
 
         for (uint32_t k = 0; k < COUNT; ++k)
         {
-            PriceT p = static_cast<PriceT>(front_base + (8 + k * 4) * TICK_SIZE);
+            uint32_t slot = (k == COUNT - 1) ? 63u : (k * 4u);
+            PriceT p = Compare{}(0ULL, 1ULL)
+                           ? static_cast<PriceT>(front_base + slot * TICK_SIZE)
+                           : static_cast<PriceT>(front_base + (63u - slot) * TICK_SIZE);
             LevelData d = make_data(9000 + k);
             src.set(SRC_OFFSET + k, p, d);
             ref_insert(p, d);
@@ -135,7 +164,10 @@ void test_spill_book_suite(const char *label)
         MaskedArray<32, PriceT, LevelData> src2;
         for (uint32_t k = 0; k < 3; ++k)
         {
-            PriceT p = static_cast<PriceT>(front_base + (12 + k * 4) * TICK_SIZE);
+            uint32_t slot = 2u + k * 4u;
+            PriceT p = Compare{}(0ULL, 1ULL)
+                           ? static_cast<PriceT>(front_base + slot * TICK_SIZE)
+                           : static_cast<PriceT>(front_base + (63u - slot) * TICK_SIZE);
             LevelData d = make_data(9500 + k);
             src2.set(2 + k, p, d);
             ref_insert(p, d);
@@ -169,13 +201,107 @@ void test_spill_book_suite(const char *label)
 
             bucket_it->second.erase(slot_it);
             if (bucket_it->second.empty())
-            {
                 ref.erase(bucket_it);
-            }
         }
     }
 
     assert(book.empty());
+    assert(pool.empty());
+
+    // 5. clear() releases all buckets back to pool and allows clean reuse
+    for (uint32_t b = 1; b <= 16; ++b)
+        book.add_level(static_cast<PriceT>((b << 6) * TICK_SIZE), make_data(4000 + b));
+    assert(!book.empty() && pool.size() == 16);
+    book.clear();
+    assert(book.empty() && pool.empty());
+
+    book.add_level(static_cast<PriceT>(64 * TICK_SIZE), make_data(5555));
+    assert(!book.empty() && book.best_price() == static_cast<PriceT>(64 * TICK_SIZE));
+    book.clear();
+    assert(book.empty() && pool.empty());
+    
+    // 6. sweep(): strict price-priority consumption across multiple buckets, partial level fill, and full drain
+    {
+        // 6a. Empty book is a clean no-op
+        book.sweep(static_cast<PriceT>(1000 * TICK_SIZE), [](PriceT, LevelData &) -> std::pair<bool, bool>
+        {
+            assert(false && "sweep must not invoke callback on empty book");
+            return {false, false};
+        });
+
+        // Populate 4 buckets with 4 levels each (16 levels total)
+        std::map<PriceT, LevelData, Compare> flat_ref;
+        for (uint32_t b = 10; b < 14; ++b)
+        {
+            PriceT base = static_cast<PriceT>((b << 6) * TICK_SIZE);
+            for (uint32_t s = 0; s < 4; ++s)
+            {
+                PriceT p = static_cast<PriceT>(base + (s * 10 + 3) * TICK_SIZE);
+                LevelData d = make_data(8000 + b * 10 + s);
+                book.add_level(p, d);
+                flat_ref[p] = d;
+            }
+        }
+
+        // 6b. Sweep 6 levels (drains 1st bucket completely, partially consumes 2nd bucket, mutates 7th level in-place)
+        uint32_t visited = 0;
+        PriceT stop_limit = Compare{}(0ULL, 1ULL)
+                                ? std::numeric_limits<PriceT>::max()
+                                : PriceT{0};
+
+        book.sweep(stop_limit, [&](PriceT p, LevelData &cur) -> std::pair<bool, bool>
+        {
+            auto it = flat_ref.begin();
+            assert(it != flat_ref.end());
+            assert(p == it->first);
+            assert(cur == it->second);
+
+            ++visited;
+            if (visited <= 6)
+            {
+                flat_ref.erase(it);
+                return {true, true}; // erase level and continue
+            }
+
+            // 7th level: partially consume (mutate in-place, keep level, stop sweeping)
+            LevelData modified = make_data(99999);
+            cur = modified;
+            it->second = modified;
+            return {false, false};
+        });
+
+        assert(visited == 7);
+        assert(!book.empty());
+        assert(book.best_price() == flat_ref.begin()->first);
+
+        // 6c. Sweep with tight limit_price that stops before best_price (no-op)
+        PriceT tight_limit = Compare{}(0ULL, 1ULL)
+                                 ? static_cast<PriceT>(book.best_price() - TICK_SIZE)
+                                 : static_cast<PriceT>(book.best_price() + TICK_SIZE);
+        book.sweep(tight_limit, [](PriceT, LevelData &) -> std::pair<bool, bool>
+        {
+            assert(false && "sweep must stop immediately when comp(limit_price, price)");
+            return {false, false};
+        });
+        assert(book.best_price() == flat_ref.begin()->first);
+
+        // 6d. Sweep all remaining levels up to the worst price in flat_ref
+        PriceT worst_remaining = flat_ref.rbegin()->first;
+        book.sweep(worst_remaining, [&](PriceT p, LevelData &cur) -> std::pair<bool, bool>
+        {
+            auto it = flat_ref.begin();
+            assert(it != flat_ref.end());
+            assert(p == it->first);
+            assert(cur == it->second);
+            flat_ref.erase(it);
+            return {true, true};
+        });
+
+        assert(flat_ref.empty());
+        assert(book.empty());
+        assert(pool.empty());
+    }
+
     std::println("[PASS] {}", label);
 }
 
@@ -215,9 +341,7 @@ void test_shared_pool_both_sides(const char *label)
     }
 
     for (uint32_t b = 65; b <= 128; ++b)
-    {
         bids.add_level(static_cast<PriceT>(b << 6), make_data(2000 + b));
-    }
     assert(bids.best_price() == static_cast<PriceT>(128ULL << 6));
 
     uint32_t drained = 0;
@@ -227,111 +351,8 @@ void test_shared_pool_both_sides(const char *label)
         drained += bids.pop_front(dst, 0, BidBook::BATCH_LANES);
     }
     assert(drained == 128);
+    assert(pool.empty());
     std::println("[PASS] {}", label);
-}
-
-struct TrackedPoolMeta
-{
-    static inline uint32_t live_instances = 0;
-
-    uint64_t order_id;
-
-    explicit TrackedPoolMeta(uint64_t id) : order_id(id)
-    {
-        ++live_instances;
-    }
-
-    ~TrackedPoolMeta()
-    {
-        --live_instances;
-    }
-};
-
-void test_order_pool_suite()
-{
-    // 1. Sequential allocation & 64-slot block rollover
-    {
-        BlockPool<256, 64, uint32_t, uint64_t> pool;
-        uint32_t prev = pool.INVALID_IDX;
-
-        for (uint32_t i = 0; i < 150; ++i)
-        {
-            uint32_t idx = pool.allocate(prev, 100 + i, 1000ULL + i);
-            assert(idx == i);
-            assert(pool.is_live(idx));
-            prev = idx;
-        }
-
-        const auto& cpool = pool;
-        for (uint32_t i = 0; i < 150; ++i)
-        {
-            assert(cpool.get<0>(i) == 100 + i);
-            assert(cpool.get<1>(i) == 1000ULL + i);
-        }
-    }
-
-    // 2. Two interleaved levels stay isolated in separate blocks & recycle freed blocks
-    {
-        BlockPool<128, 64, uint32_t, uint64_t> pool;
-        uint32_t prev_a = pool.INVALID_IDX;
-        uint32_t prev_b = pool.INVALID_IDX;
-
-        for (uint32_t i = 0; i < 64; ++i)
-        {
-            prev_a = pool.allocate(prev_a, 10 + i, 2000ULL + i);
-            prev_b = pool.allocate(prev_b, 20 + i, 3000ULL + i);
-            assert(prev_a == i);
-            assert(prev_b == 64 + i);
-        }
-
-        // Deallocate block 0 (0..63) in reverse order
-        for (uint32_t i = 64; i > 0; --i)
-        {
-            uint32_t idx = i - 1;
-            pool.deallocate(idx);
-            assert(!pool.is_live(idx));
-        }
-
-        // Block 1 (64..127) remains untouched
-        for (uint32_t i = 64; i < 128; ++i)
-        {
-            assert(pool.is_live(i));
-            assert(pool.get<0>(i) == 20 + (i - 64));
-            assert(pool.get<1>(i) == 3000ULL + (i - 64));
-        }
-
-        // Allocating a third level reuses recycled block 0 (0..63) without overflowing 128 capacity
-        uint32_t prev_c = pool.INVALID_IDX;
-        for (uint32_t i = 0; i < 64; ++i)
-        {
-            prev_c = pool.allocate(prev_c, 30 + i, 4000ULL + i);
-            assert(prev_c == i);
-            assert(pool.get<0>(prev_c) == 30 + i);
-            assert(pool.get<1>(prev_c) == 4000ULL + i);
-        }
-    }
-
-    // 3. Non-trivial destructor runs only for live elements on deallocate and ~OrderPool()
-    assert(TrackedPoolMeta::live_instances == 0);
-    {
-        BlockPool<256,64,uint32_t, TrackedPoolMeta> pool;
-        uint32_t prev = pool.INVALID_IDX;
-
-        for (uint32_t i = 0; i < 100; ++i)
-        {
-            prev = pool.allocate(prev, i + 1, 5000ULL + i);
-        }
-        assert(TrackedPoolMeta::live_instances == 100);
-
-        for (uint32_t i = 0; i < 40; ++i)
-        {
-            pool.deallocate(i * 2);
-        }
-        assert(TrackedPoolMeta::live_instances == 60);
-    }
-    assert(TrackedPoolMeta::live_instances == 0);
-
-    std::println("[PASS] OrderPool suite");
 }
 
 template <typename PriceT, PriceT TICK_SIZE, typename LevelData, typename Compare>
@@ -364,7 +385,6 @@ void test_spill_book_bad_inputs_case(const char *label)
         }
         assert(!book.empty());
 
-        // Unaligned batch in push_front (including slot 63 with max remainder TICK_SIZE - 1)
         MaskedArray<32, PriceT, LevelData> bad_src{};
         PriceT bucket_start = static_cast<PriceT>(128 * TICK_SIZE);
         for (uint32_t k = 0; k < Book::BATCH_LANES; ++k)
@@ -382,15 +402,14 @@ void test_spill_book_bad_inputs_case(const char *label)
         }
     }
 
-    // 2. Out-of-bucket prices inside push_front (vdiff > MAX_DIFF and wrapped negative vdiff)
+    // 2. Out-of-bucket prices inside push_front (slot 64 boundary, vdiff > MAX_DIFF, and wrapped negative vdiff)
     {
         MaskedArray<32, PriceT, LevelData> oob_src{};
         PriceT anchor = static_cast<PriceT>(256 * TICK_SIZE);
         oob_src.set(0, anchor, make_data(500));
-        // Price far beyond slot 63
-        oob_src.set(1, static_cast<PriceT>(anchor + 100 * TICK_SIZE), make_data(501));
-        // Price in an earlier bucket (wraps unsigned subtraction on ascending, or > MAX_DIFF on descending)
+        oob_src.set(1, static_cast<PriceT>(anchor + 64 * TICK_SIZE), make_data(501)); // exact slot-64 off-by-one
         oob_src.set(2, static_cast<PriceT>(64 * TICK_SIZE), make_data(502));
+        book.push_front(anchor, oob_src, 0, 2);
         book.push_front(anchor, oob_src, 0, 3);
     }
 
@@ -408,7 +427,6 @@ void test_spill_book_bad_inputs_case(const char *label)
 
         if constexpr (sizeof(PriceT) == 8)
         {
-            // Explicitly exceed 44-bit MAX_BUCKET_ID ((1ULL << 44) * (TICK_SIZE << 6))
             constexpr PriceT OVERFLOW_BUCKET_PRICE = static_cast<PriceT>((1ULL << 44) * (uint64_t(TICK_SIZE) << 6));
             if constexpr (OVERFLOW_BUCKET_PRICE > 0)
             {
@@ -436,11 +454,9 @@ void test_spill_book_bad_inputs_case(const char *label)
         assert(pool.full());
         assert(pool.size() == cap);
 
-        // Updates to already-allocated buckets still succeed while pool is full
         PriceT existing_p = static_cast<PriceT>((1ULL << 6) * TICK_SIZE);
         book.update_level(existing_p, [&](LevelData &cur) noexcept { cur = make_data(9999); });
 
-        // push_front when pool is full drops cleanly without crashing
         MaskedArray<32, PriceT, LevelData> full_src{};
         PriceT extra_base = static_cast<PriceT>(((cap + 100) << 6) * TICK_SIZE);
         full_src.set(0, extra_base, make_data(8888));
@@ -461,11 +477,11 @@ void test_spill_book_bad_inputs_case(const char *label)
 
     std::println("[PASS] {}", label);
 }
-
+}
 
 void test_spill_book()
 {
-    test_order_pool_suite();
+    using namespace test_sb;
 
     // Sub-dollar / raw 1-tick ($0.0001)
     test_spill_book_suite<uint64_t, 1, QuoteData64, std::less<>>("SpillBook u64 tick=1 min");
@@ -486,7 +502,6 @@ void test_spill_book()
     test_spill_book_suite<uint64_t, 25, QuoteData64, std::less<>>("SpillBook u64 tick=25 (0.25) min");
     test_spill_book_suite<uint64_t, 25, QuoteData64, std::greater<>>("SpillBook u64 tick=25 (0.25) max");
 
-
     test_shared_pool_both_sides<uint64_t, QuoteData64>("SharedPool<uint64_t, QuoteData64>");
     test_shared_pool_both_sides<uint32_t, QuoteData32>("SharedPool<uint32_t, QuoteData32>");
     test_shared_pool_both_sides<uint32_t, QuoteData64>("SharedPool<uint32_t, QuoteData64>");
@@ -500,5 +515,4 @@ void test_spill_book()
     test_spill_book_bad_inputs_case<uint64_t, 31'250'000ULL, QuoteData64, std::greater<>>("SpillBook bad-input u64 tick=31.25M max");
     test_spill_book_bad_inputs_case<uint32_t, 100, QuoteData32, std::less<>>("SpillBook bad-input u32 tick=100 min");
     test_spill_book_bad_inputs_case<uint32_t, 100, QuoteData32, std::greater<>>("SpillBook bad-input u32 tick=100 max");
-
 }

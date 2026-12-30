@@ -234,43 +234,89 @@ Simulated with `llvm-mca` (`-mcpu=graniterapids`) on `Level3BookBuilder<uint64_t
 * **Compile-time `OrderMeta` zero-overhead when unused (`76` vs. `107` cycles):** When `OrderMeta = void` (or the fill callback does not accept `OrderMeta`), `if constexpr (pass_meta)` eliminates the hash-map lookup completely on partial fills—saving **31 cycles** (**76 vs. 107 cycles**).
 * **Sub-5-cycle to 6.7-cycle per-order scaling on Pro-Rata allocation (`149` -> `163` cycles across 4 orders):** `submit_bid_prorata` sums level liquidity horizontally via AVX-512 `reduce_add` and executes the 64-bit `(resting_qty * qty) / total_qty` floor pass in **149 cycles** (`L3`) / **164 cycles** (`L3Meta`) for 1 order and **163 cycles** (`L3`) / **184 cycles** (`L3Meta`) for 4 orders, while delegating full-level sweeps (`qty >= total_qty`) directly to the FIFO drain fast path (**186–187 cycles**).
 
-## Core Data Structure Benchmarks (`SimdBucketHashMap`, `BlockHeap`, & `Slab`)
+## Core Data Structure Benchmarks (`BasicMaskedArray`, `SimdBucketHashMap`, `BlockHeap`, & `Slab`)
 
-Simulated with `llvm-mca` (`-mcpu=graniterapids`) across the three underlying zero-allocation primitives powering `SpillBook` and `Level3BookBuilder`:
+Simulated with `llvm-mca` (`-mcpu=graniterapids`) across the four underlying zero-allocation primitives powering `SpillBook` and `Level3BookBuilder`:
 
-### 1. `SimdBucketHashMap<uint64_t, uint64_t, 65536>` (`8`-Key Cache-Line Probe Groups)
+### 1. `BasicMaskedArray` — 1 Column (Cycles)
 
-| Operation & Probe Path | 1-Group (`<= 8` keys) | 2-Group (`1` collision) | Marginal Probe Cost | Architectural Notes |
-| :--- | :---: | :---: | :---: | :--- |
-| **`find` (hit)** | **36** | **39** | **+3 cyc** | Single `vmovdqa64` + `vpcmpeqq` + `tzcnt` + value load (`+3` cyc per extra 8-key line) |
-| **`find` (miss)** | **27** | — | — | Early exit on `EMPTY_KEY` sentinel in first 8-key cache line (`0` value loads) |
-| **`insert` (empty / tombstone reuse)** | **47** | **48** | **+1 cyc** | Tracks `first_tomb_slot` via `cmovne` and recycles tombstones upon `EMPTY_KEY` termination |
-| **`erase` (hit)** | **43** | **46** | **+3 cyc** | Branchless `sbb` selects `EMPTY_KEY` vs. `TOMBSTONE` based on group occupancy |
+| Operation & Scenario | `u8` (`64`, 1 ZMM) | `u16` (`64`, 2 ZMM) | `u32` (`32`, 2 ZMM) | `u64` (`24`, 3 ZMM) | `u64` (`64`, 8 ZMM) | `NonSimd` (`24`, `16B`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`find` (tail hit)** | **34** | **38** | **38** | **40** | **48** | — |
+| **`find` (miss)** | **34** | **38** | **38** | **40** | **48** | — |
+| **`insert` (midpoint)** | **36** | **50** | **47** | **49** | **50** | **48** |
+| **`remove` (midpoint)** | **30** | **43** | **34** | **34** | **34** | **46** |
+| **`gather_to` (8 sparse)** | **36** | **46** | **42** | **50** | **61** | **41** |
+| **`self_compact` (8 sparse)** | **36** | **45** | **41** | **49** | **60** | **38** |
+| **`scatter_to` (8 arbitrary slots)** | **68** | **89** | **42** | **42** | **42** | **43** |
+| **`expand_to` (8 sorted slots)** | **54** | **69** | **42** | **42** | **42** | **43** |
 
-### 2. `BlockHeap<KeyT, 4096>` (`8`-Way `u64` & `16`-Way `u32` SIMD d-ary Heap)
+### 2. `BasicMaskedArray` — 2 Columns (Cycles)
 
-| Operation & Tree Path | `u64` (`8`-way) | `u32` (`16`-way) | Architectural Notes |
+| Operation & Scenario | `<u64, u64>` (`24` lvls) | `<u32, u32>` (`32` lvls) | `<u64, u32>` (`24` lvls) | `<u32, u16>` (`32` lvls) | `<u64, NonSimd>` (`24` lvls) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`find` (tail hit)** | **40** | **38** | **40** | **38** | **40** |
+| **`find` (miss)** | **40** | **38** | **40** | **38** | **40** |
+| **`insert` (midpoint)** | **49** | **47** | **49** | **46** | **51** |
+| **`remove` (midpoint)** | **34** | **34** | **30** | **36** | **46** |
+| **`gather_to` (8 sparse)** | **51** | **45** | **51** | **44** | **54** |
+| **`self_compact` (8 sparse)** | **50** | **43** | **49** | **44** | **52** |
+| **`scatter_to` (8 arbitrary slots)** | **43** | **45** | **43** | **87** | **44** |
+| **`expand_to` (8 sorted slots)** | **43** | **45** | **43** | **69** | **44** |
+
+### 3. Bucket Transfers & `gather_to` Register Scaling (Cycles)
+
+| Operation / Dispatch Path | `u8` (`1B`) | `u16` (`2B`) | `u32` (`4B`) | `u64` (`8B`) | `<u64, NonSimd>` (`8B+16B`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Bucket push_scatter`** (`TopArray` → `64`-slot) | — | — | **46** *(16 lanes)* | **42** *(8 lanes)* | **43** *(8 lanes)* |
+| **`Bucket pop_gather`** (`64`-slot → `TopArray`) | — | — | **46** *(16 lanes)* | **61** *(8 lanes)* | **42** *(8 lanes)* |
+| **`gather_to` (`Reg1` — 1 ZMM, `vperm*`)** | **39** | **47** | **47** | **47** | — |
+| **`gather_to` (`Reg2` — 2 ZMM, `vpermi2*`)** | — | **51** | **47** | **47** | — |
+| **`gather_to` (`Reg3` — 3 ZMM, `vpermt2*` + `vperm*`)** | — | — | **55** | **55** | — |
+| **`gather_to` (`Reg4` — 4 ZMM, `2× vpermt2*` + `blend`)** | — | — | **52** | **52** | — |
+| **`gather_to` (`Reg5` — 5 ZMM, 1 chunk `vpgatherdq`)** | — | — | — | **74** | — |
+| **`gather_to` (`Reg8` — 8 ZMM, 1 chunk `vpgatherdq`)** | — | — | — | **74** | — |
+
+### 4. `SimdBucketHashMap` (`Cold Cycles` / `Block RThroughput`)
+
+| Operation & Probe Path | `<u64, u64>` Pow2 (`65536`) | `<u64, u64>` NP2 (`65528`) | `<u32, u64>` Pow2 (`65536`) | `<u32, u64>` NP2 (`65520`) | `<u32, 16B>` Pow2 (`65536`) | Architectural Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`find` (1-group hit)** | **57** (`4.3` RThru) | **59** (`5.0` RThru) | **56** (`4.2` RThru) | **57** (`5.2` RThru) | — | Single `vmovdqa64` + `vpcmpeqq`/`vpcmpeqd` + `tzcnt` + value load (`0` distance math on home group) |
+| **`find` (2-group hit, 1 collision)** | **59** (`6.0` RThru) | **61** (`6.8` RThru) | **57** (`6.0` RThru) | **59** (`7.2` RThru) | — | Skips distance math on full home group (`cur_dist == 0`), advances to group 1, and hits |
+| **`find` (1-group empty miss)** | **36** (`5.0` RThru) | **38** (`5.0` RThru) | **35** (`5.0` RThru) | **36** (`6.0` RThru) | — | Early exit on `EMPTY_KEY` sentinel in home group (`0` value loads) |
+| **`find` (2-group `probe_dist` miss)** | **59** (`11.0` RThru) | **69** (`12.0` RThru) | **51** (`11.0` RThru) | **60** (`12.0` RThru) | — | On-the-fly SIMD wrap distance (`vpmullq`/`vpmulld` + Lemire `fastrange` for NP2) aborts when `probe_dist < cur_dist` |
+| **`insert` (1-group clean empty)** | **54** (`5.8` RThru) | **56** (`6.3` RThru) | **53** (`5.8` RThru) | **54** (`9.2` RThru) | **54** (`10.7` RThru) | Direct key + value store into `EMPTY_KEY` slot in home group (`0` shifting) |
+| **`insert` (2-group clean empty)** | **59** (`13.0` RThru) | **66** (`14.0` RThru) | **56** (`11.0` RThru) | **60** (`14.0` RThru) | **58** (`14.3` RThru) | No richer slot in group 1 (`richer == 0`); stores directly into empty slot |
+| **`insert` (1-block intra-shift)** | **106** (`16.0` RThru) | **113** (`16.8` RThru) | **102** (`18.0` RThru) | **114** (`20.7` RThru) | **113** (`26.0` RThru) | C++26 `template for` aligned `vmovdqa` + `valign` right-shift + direct scalar write |
+| **`insert` (2-block cross-shift)** | **90** (`27.2` RThru) | **96** (`27.8` RThru) | **87** (`28.5` RThru) | **95** (`30.0` RThru) | **89** (`39.0` RThru) | Shifts full block 0 right via aligned `valign`, carries evicted pair across boundary |
+| **`erase` (1-block intra-shift)** | **107** (`14.0` RThru) | **114** (`14.8` RThru) | **103** (`14.8` RThru) | **112** (`15.5` RThru) | **102** (`18.8` RThru) | Tombstone-free C++26 `template for` aligned `vmovdqa` + `valign` left-shift |
+| **`erase` (2-block cross-shift)** | **110** (`24.5` RThru) | **117** (`26.8` RThru) | **109** (`25.2` RThru) | **120** (`26.7` RThru) | **110** (`34.2` RThru) | Pulls `keys[ng]`/`values[ng]` across boundary into block 0, then left-shifts block 1 |
+
+### 5. `BlockHeap<KeyT, 4096>` (`8`-Way `u64` & `16`-Way `u32` SIMD d-ary Heap, `N = 2,048`)
+
+| Operation & Tree Path | `u64` (`8`-way, 4 levels) | `u32` (`16`-way, 3 levels) | Architectural Notes |
 | :--- | :---: | :---: | :--- |
-| **`push` (no sift)** | **23** | — | Appends at `end_pos`, single scalar parent check (`entry >= parent`) |
-| **`push` (1-level `sift_up` -> root)** | **28** | — | Promotes new minimum to `ROOT_POS` (`+5` cyc over no-sift) |
-| **`push_front` (1-level `sift_up`)** | **23** | — | Installs new best bucket at `ROOT_POS` and sifts `old_root` into child tier |
-| **`pop` (1-level SIMD `sift_down`)** | **59** | **55** | Single `64`-byte ZMM child load + `vpminuq`/`vpminud` + `tzcnt` (`576` / `1,088` price levels) |
-| **`pop` (2-level SIMD `sift_down`)** | **102** | — | Traverses 2 tree levels (`4,672` price levels for `u64`; `+43` cyc per extra tree level) |
-| **`remove` (1-level SIMD `sift_down`)** | **59** | — | Replaces removed slot with `last_entry` and sifts down 1 level in parallel |
+| **`push` (leaf → root `sift_up`)** | **39** | **34** | Unrolled scalar parent climb (`shr 3`/`4` + `lea`), ~9–11 cyc per tree level |
+| **`push_front` (root swap + `sift_up`)** | **34** | **31** | Installs new best entry at `ROOT_POS` and sifts `old_root` into child tier |
+| **`pop` (full-height SIMD `sift_down`)** | **168** | **120** | Aligned `64`-byte ZMM child load + `vpminuq`/`vpminud` tree + `vpcmpeq` + `tzcnt` (~40 cyc/level) |
+| **`replace_top` (fused `pop` + `sift_down`)** | **167** | **119** | Replaces root and sifts down in a single pass (avoids `pop` + `push` round-trip) |
+| **`remove` (mid-tree `remove_mid`)** | **25** | **25** | Replaces removed slot with `last_entry` and terminates immediately when heap order holds |
 
-### 3. `Slab<int, uint64_t, 65536>` (`SLOT_COUNT = 8,160`, Two-Tier 512-Bit `CacheLineMask`)
+### 6. `Slab<SlabHeader, uint64_t, CAP>` (`4,096` / `32,768` / `524,288` Slots)
 
-| Operation & Bitmap Transition Path | Cycles | Architectural Notes |
-| :--- | :---: | :--- |
-| **`allocate` (fast path — leaf stays non-full)** | **70** | Direct `lane0` `tzcnt` on `tier2` (`TIER1_LINES <= 64`) + `vpermq` & `vpandnd` masked ZMM blend on `tier1[line]` |
-| **`allocate` (leaf exhausted -> update `tier2`)** | **71** | Clears summary bit in `tier2` ZMM mask in parallel with slot initialization (`+1` cyc over fast path) |
-| **`deallocate` (fast path — leaf already non-full)** | **28** | Pure ZMM `vpord` + `vpblendmq` (`vmovdqa64{k}`) on `tier1[line]` (`tier2` untouched) |
-| **`deallocate` (leaf reopened -> update `tier2`)** | **30** | Propagates bit set to `tier2` ZMM mask (`+2` cyc when a full `512`-slot leaf becomes non-full) |
+| Operation & Bitmap Transition Path | `4,096` (1-tier) | `32,768` (2-tier) | `524,288` (3-tier) | Architectural Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **`allocate` (fast path — leaf stays non-full)** | **50** | **66** | **82** | Direct `tzcnt` on top summary mask + `vpermq` & `vpandnd` masked ZMM blend on leaf |
+| **`allocate` (leaf exhausted -> update parent)** | **50** | **66** | **82** | Clears summary bit in parent ZMM mask in parallel with slot initialization (`+0` cyc over fast path) |
+| **`deallocate` (fast path — leaf already non-full)** | **35** | **37** | **37** | Pure ZMM `vpord` + `vpblendmq` (`vmovdqa64{k}`) on leaf mask (summary untouched) |
+| **`deallocate` (leaf reopened -> update parent)** | **27** | **27** | **27** | Propagates bit set up summary hierarchy when a full `512`-slot leaf reopens |
+| **`for_each_allocated` (`64` items)** | **166** (`2.6` cyc/item) | **206** (`3.2` cyc/item) | — | Compressed bitmap iteration across active `512`-slot cache-line blocks |
 
 ### Key Takeaways
-* **`+1 to +3` cycles per extra 8-key probe group in `SimdBucketHashMap`:** Once the Fibonacci hash and target broadcast are computed in the prologue, probing an additional `64`-byte cache line executes out-of-order in **1–3 cycles** (`36 -> 39` on `find`, `47 -> 48` on `insert`, `43 -> 46` on `erase`), while `2×` capacity sizing (`<= 50%` load factor) keeps lookups within 1–2 cache lines.
-* **Wide `8`-way / `16`-way `BlockHeap` keeps deep-book priority queues 1–2 levels shallow (`23–59` cycles):** `push` and `push_front` complete in **23–28 cycles**, while a single `64`-byte ZMM `sift_down` evaluates `8` (`u64`) or `16` (`u32`) children in **55–59 cycles**—covering up to `576` (`u64`) or `1,088` (`u32`) price levels in 1 tree level and `4,672` (`u64`) or `17,472` (`u32`) price levels in 2 tree levels (`102` cycles).
-* **Sub-30-cycle `Slab` frees and 70-cycle allocations with uniform ZMM load/store forwarding:** `Slab::deallocate` updates `tier1[line]` in **28 cycles** (**30 cycles** when reopening a full `512`-slot leaf in `tier2`), while `Slab::allocate` completes in **70–71 cycles** using pure `64`-byte aligned ZMM operations to avoid store-to-load forwarding stalls across back-to-back chunk churn.
+* **`expand_to` cuts narrow-scatter latency by 14–20 cycles on `u8`/`u16` (`54`–`69` vs. `68`–`89` cycles):** When destination indices are strictly increasing, `expand_to` dispatches directly to single-instruction `vpexpandb` / `vpexpandw` in registers (`54` vs. `68` cyc for `u8`, `69` vs. `87`–`89` cyc for `u16`), while `u32` and `u64` use hardware `vpscatterdd` / `vpscatterqd` (`42`–`45` cyc).
+* **`+1 to +2` cycles per extra probe group in `SimdBucketHashMap` (`56–61` cycles):** Probing an additional `64`-byte cache line executes out-of-order in **1–2 cycles** (`57 → 59` on `<u64, u64>` `find`, `56 → 57` on `<u32, u64>` `find`), while `2×` capacity sizing (`<= 50%` load factor) keeps lookups within 1–2 cache lines and avoids Robin Hood shifts (`53–56` cycles on clean inserts).
+* **Wide `8`-way / `16`-way `BlockHeap` keeps deep-book priority queues shallow (`31`–`168` cycles at `N = 2,048`):** `16`-way `u32` reduces tree depth from 4 levels (`u64`) to 3 levels for `2,048` active buckets—cutting `pop` from **168 → 120 cycles** and `push` from **39 → 34 cycles**—while `replace_top` fuses root consumption and insertion into a single downward pass.
+* **`Slab` scales across 1, 2, and 3 hierarchy tiers (`50` / `66` / `82` cycles `allocate`, `27`–`37` cycles `deallocate`):** Each additional 512-way summary tier adds a deterministic **+16 cycles** to `allocate` (`4,096` → `32,768` → `524,288` slots) with **zero latency penalty** when exhausting a `512`-slot leaf (`50` / `66` / `82` cycles), while `deallocate` stays flat at **27–37 cycles** regardless of capacity.
 
 ## Acknowledgments
 

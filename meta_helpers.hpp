@@ -16,6 +16,47 @@ struct Overloaded : Ts...
     using Ts::operator()...;
 };
 
+struct ReverseBitRange
+{
+    uint64_t mask;
+
+    struct Iterator
+    {
+        uint64_t m;
+        constexpr uint32_t operator*() const noexcept { return 63u - static_cast<uint32_t>(std::countl_zero(m)); }
+        constexpr Iterator &operator++() noexcept
+        {
+            m ^= (1ULL << (63u - static_cast<uint32_t>(std::countl_zero(m))));
+            return *this;
+        }
+        constexpr bool operator!=(std::default_sentinel_t) const noexcept { return m != 0; }
+    };
+
+    constexpr Iterator begin() const noexcept { return {mask}; }
+    static constexpr std::default_sentinel_t end() noexcept { return {}; }
+};
+
+struct BitRange
+{
+    uint64_t mask;
+
+    struct Iterator
+    {
+        uint64_t m;
+        constexpr uint32_t operator*() const noexcept { return std::countr_zero(m); }
+        constexpr Iterator &operator++() noexcept
+        {
+            m &= m - 1;
+            return *this;
+        }
+        constexpr bool operator!=(std::default_sentinel_t) const noexcept { return m != 0; }
+    };
+
+    constexpr Iterator begin() const noexcept { return {mask}; }
+    static constexpr std::default_sentinel_t end() noexcept { return {}; }
+    constexpr ReverseBitRange reverse() const noexcept { return {mask}; }
+};
+
 template <typename T, template <typename...> typename Tmpl>
 concept is_template = decltype(Overloaded
 {

@@ -60,13 +60,6 @@ struct PoolColumn
     }
 };
 
-template <typename IndexSeq, uint32_t CAPACITY, typename... ElemTs>
-struct PoolStorage;
-
-template <size_t... Is, uint32_t CAPACITY, typename... ElemTs>
-struct PoolStorage<std::index_sequence<Is...>, CAPACITY, ElemTs...>: PoolColumn<ElemTs, CAPACITY, Is>...
-{};
-
 template <uint32_t NUM_BLOCKS, uint32_t BLOCK_STRIDE>
 struct BlockFreeList
 {
@@ -109,15 +102,15 @@ template <typename T, uint32_t CAPACITY>
 class ObjectPool
 {
 private:
-    PoolColumn<T, CAPACITY>    col_;
-    BlockFreeList<CAPACITY, 1> free_list_;
+    PoolColumn<T, CAPACITY>    col;
+    BlockFreeList<CAPACITY, 1> free_list;
 
 public:
     using value_type = T;
 
     ObjectPool()
     {
-        free_list_.init(col_);
+        free_list.init(col);
     }
 
     ObjectPool(const ObjectPool &) = delete;
@@ -126,7 +119,7 @@ public:
     auto &&operator[](this auto &&self, uint32_t idx) noexcept
     {
         [[assume(idx < CAPACITY)]];
-        return std::forward_like<decltype(self)>(self.col_.get(idx));
+        return std::forward_like<decltype(self)>(self.col.get(idx));
     }
 
     static constexpr size_t max_size() noexcept
@@ -138,19 +131,26 @@ public:
         requires std::constructible_from<T, Args...>
     uint32_t allocate(Args &&...args)
     {
-        uint32_t idx = free_list_.alloc_block(col_);
+        uint32_t idx = free_list.alloc_block(col);
         [[assume(idx < CAPACITY)]];
-        col_.construct(idx, std::forward<Args>(args)...);
+        col.construct(idx, std::forward<Args>(args)...);
         return idx;
     }
 
     void deallocate(uint32_t idx)
     {
         [[assume(idx < CAPACITY)]];
-        col_.destroy(idx);
-        free_list_.free_block(col_, idx);
+        col.destroy(idx);
+        free_list.free_block(col, idx);
     }
 };
+
+template <typename IndexSeq, uint32_t CAPACITY, typename... ElemTs>
+struct PoolStorage;
+
+template <size_t... Is, uint32_t CAPACITY, typename... ElemTs>
+struct PoolStorage<std::index_sequence<Is...>, CAPACITY, ElemTs...>: PoolColumn<ElemTs, CAPACITY, Is>...
+{};
 
 template <uint32_t CAPACITY, uint32_t BLOCK_SIZE, typename... ElemTs>
     requires (sizeof...(ElemTs) > 0 &&
@@ -169,17 +169,15 @@ private:
         std::tuple<uint8_t, uint16_t, uint32_t, uint64_t>>;
 
 
-    PoolStorage<std::make_index_sequence<sizeof...(ElemTs)>, CAPACITY, ElemTs...> storage_;
-    BlockFreeList<NUM_BLOCKS, BLOCK_SIZE> free_list_;
+    PoolStorage<std::make_index_sequence<sizeof...(ElemTs)>, CAPACITY, ElemTs...> storage;
+    BlockFreeList<NUM_BLOCKS, BLOCK_SIZE> free_list;
     MaskT live_mask_[NUM_BLOCKS]{};
 
     template <size_t Col>
     auto &&column(this auto &&self)
     {
         using ColT = PoolColumn<ElemTs...[Col], CAPACITY, Col>;
-        return static_cast<decltype(std::forward_like<decltype(self)>(std::declval<ColT &>()))>(
-            self.storage_
-        );
+        return static_cast<decltype(std::forward_like<decltype(self)>(std::declval<ColT &>()))>(self.storage);
     }
 
     void destroy_row(uint32_t idx)
@@ -191,11 +189,10 @@ private:
         }
     }
 
-
 public:
     BlockPool()
     {
-        free_list_.init(column<0>());
+        free_list.init(column<0>());
     }
 
     BlockPool(const BlockPool &) = delete;
@@ -220,7 +217,7 @@ public:
     {
         [[assume(prev_idx == INVALID_IDX || (prev_idx < CAPACITY && is_live(prev_idx)))]];
         uint32_t idx = (prev_idx == INVALID_IDX || (prev_idx % BLOCK_SIZE) == BLOCK_SIZE - 1)
-            ? (free_list_.alloc_block(column<0>()) * BLOCK_SIZE)
+            ? (free_list.alloc_block(column<0>()) * BLOCK_SIZE)
             : (prev_idx + 1);
 
         [[assume(idx < CAPACITY && !is_live(idx))]];
@@ -243,7 +240,7 @@ public:
 
         if (live_mask_[b] == 0)
         {
-            free_list_.free_block(column<0>(), b);
+            free_list.free_block(column<0>(), b);
         }
     }
 
@@ -278,19 +275,6 @@ struct CacheLineMask
         return avail_lanes() == 0;
     }
 
-    uint32_t first_avail() const noexcept
-    {
-        uint8_t avail = avail_lanes();
-        if (avail == 0)
-            return 512u;
-
-        uint32_t lane = std::countr_zero(avail);
-        [[assume(lane < 8u)]];
-        uint64_t w = Tr::get_lane(reg, lane);
-        [[assume(w != 0ULL)]];
-        return lane * 64u + std::countr_zero(w);
-    }
-
     auto allocate_bit() noexcept
     {
         struct Result { uint32_t bit; bool last; };
@@ -302,10 +286,12 @@ struct CacheLineMask
         uint64_t w = Tr::get_lane(reg, lane);
         [[assume(w != 0ULL)]];
 
-        uint32_t bit = std::countr_zero(w);
-        reg = Tr::set_lane(reg, lane, _mm512_andnot_si512(Tr::set(1ULL << bit), reg));
+        uint32_t bit    = std::countr_zero(w);
+        uint64_t w_next = w & (w - 1ULL);
+        reg = Tr::set_lane(reg, lane, w_next);
 
-        return Result{lane * 64u + bit, ((w & (w - 1ULL)) == 0ULL) && std::has_single_bit(avail)};
+        bool last = ((w_next | static_cast<uint64_t>(avail & (avail - 1u))) == 0ULL);
+        return Result{lane * 64u + bit, last};
     }
 
     void clear_bit(uint32_t bit) noexcept
@@ -334,10 +320,16 @@ struct CacheLineMask
         reg = Tr::set_lane(reg, lane, _mm512_or_si512(reg, Tr::set(1ULL << sub)));
     }
 
+    __m512i free_counts() const noexcept
+    {
+        return _mm512_popcnt_epi64(reg);
+    }
+
     size_t free_count() const noexcept
     {
-        return static_cast<size_t>(Tr::reduce_add(_mm512_popcnt_epi64(reg)));
+        return static_cast<size_t>(Tr::reduce_add(free_counts()));
     }
+
 };
 
 template <typename HeaderT, typename T, size_t SLAB_SIZE>
@@ -345,8 +337,9 @@ template <typename HeaderT, typename T, size_t SLAB_SIZE>
               SLAB_SIZE >= 4096uz &&
               SLAB_SIZE <= (1uz << 28) &&
               SLAB_SIZE >= alignof(T))
-struct Slab
+class Slab
 {
+public:
     template <size_t N>
     struct AlignedStorage
     {
@@ -389,11 +382,35 @@ struct Slab
     static constexpr size_t   TIER1_LINES = (SLOT_COUNT + 511uz) / 512uz;
     static constexpr auto     OFFSETS     = LayoutTuple<SLOT_COUNT>::OFFSETS;
 
+    static consteval std::array<uint64_t, 8uz> make_prefix_words(size_t count) noexcept
+    {
+        std::array<uint64_t, 8uz> w{};
+        size_t full_words = count / 64uz;
+        size_t rem_bits   = count % 64uz;
+
+        for (size_t i = 0uz; i < full_words; ++i)
+            w[i] = ~0ULL;
+
+        if (full_words < 8uz && rem_bits != 0uz)
+            w[full_words] = (1ULL << rem_bits) - 1ULL;
+
+        return w;
+    }    
+    alignas(64) static constexpr auto LAST_LINE_PAD = []() consteval
+    {
+        constexpr size_t rem = SLOT_COUNT % 512uz;
+        auto w = make_prefix_words(rem == 0uz ? 512uz : rem);
+        for (auto &x : w)
+            x = ~x;
+        return w;
+    }();
+
     HeaderT header{};
     CacheLineMask tier2;
     CacheLineMask tier1[TIER1_LINES];
     AlignedStorage<SLOT_COUNT> storage;
 
+public:
     Slab() noexcept
     {
         static_assert(offsetof(Slab, tier2)   == OFFSETS[1]);
@@ -402,21 +419,6 @@ struct Slab
         static_assert(sizeof(Slab)            <= SLAB_SIZE);
 
         using Tr = CacheLineMask::Tr;
-
-        auto make_prefix_words = [](size_t count) consteval -> std::array<uint64_t, 8uz>
-        {
-            std::array<uint64_t, 8uz> w{};
-            size_t full_words = count / 64uz;
-            size_t rem_bits   = count % 64uz;
-
-            for (size_t i = 0uz; i < full_words; ++i)
-                w[i] = ~0ULL;
-
-            if (full_words < 8uz && rem_bits != 0uz)
-                w[full_words] = (1ULL << rem_bits) - 1ULL;
-
-            return w;
-        };
 
         tier2.reg = std::apply([](auto... x) noexcept { return Tr::set(x...); }, make_prefix_words(TIER1_LINES));
 
@@ -435,12 +437,13 @@ struct Slab
     static constexpr size_t capacity() noexcept { return SLOT_COUNT; }
     static constexpr size_t max_size() noexcept { return SLOT_COUNT; }
 
-
     size_t size() const noexcept
     {
-        size_t free_total = 0uz;
+        using Tr    = CacheLineMask::Tr;
+        __m512i acc = Tr::zero();
         for (size_t line = 0uz; line < TIER1_LINES; ++line)
-            free_total += tier1[line].free_count();
+            acc = Tr::add(acc, tier1[line].free_counts());
+        size_t free_total = static_cast<size_t>(Tr::reduce_add(acc));
         [[assume(free_total <= SLOT_COUNT)]];
         return SLOT_COUNT - free_total;
     }
@@ -468,11 +471,14 @@ struct Slab
         return tier2.is_full();
     }
 
-    auto &operator[](this auto &&self, uint32_t idx) noexcept
+    auto &&operator[](this auto &&self, uint32_t idx) noexcept
     {
         [[assume(idx < SLOT_COUNT)]];
-        return *std::start_lifetime_as<T>(self.storage.data + static_cast<size_t>(idx) * sizeof(T));
+        auto *ptr = std::launder(reinterpret_cast<T *>(
+            const_cast<std::byte *>(self.storage.data) + static_cast<size_t>(idx) * sizeof(T)));
+        return std::forward_like<decltype(self)>(*ptr);
     }
+
 
     template <typename... Args>
         requires std::constructible_from<T, Args...>
@@ -481,9 +487,15 @@ struct Slab
         uint32_t line = [&]() noexcept -> uint32_t
         {
             if constexpr (TIER1_LINES <= 64uz)
-                return static_cast<uint32_t>(std::countr_zero(CacheLineMask::Tr::lane0(tier2.reg)));
+                return std::countr_zero(CacheLineMask::Tr::lane0(tier2.reg));
             else
-                return tier2.first_avail();
+            {
+                using Tr = CacheLineMask::Tr;
+                uint8_t avail = tier2.avail_lanes();
+                uint32_t lane = std::countr_zero(avail);
+                uint64_t w    = Tr::get_lane(tier2.reg, lane % 8);
+                return lane * 64u + std::countr_zero(w);
+            }
         }();
 
         if (line < TIER1_LINES) [[likely]]
@@ -497,8 +509,9 @@ struct Slab
             size_t idx = static_cast<size_t>(line) * 512uz + sub;
             [[assume(idx < SLOT_COUNT)]];
 
-            std::construct_at(std::start_lifetime_as<T>(storage.data + idx * sizeof(T)),
-                              std::forward<Args>(args)...);
+            std::construct_at(reinterpret_cast<T *>(storage.data + idx * sizeof(T)),
+                          std::forward<Args>(args)...);
+
             return static_cast<uint32_t>(idx);
         }
 
@@ -511,7 +524,8 @@ struct Slab
     bool deallocate(uint32_t idx) noexcept
     {
         [[assume(idx < SLOT_COUNT)]];
-        std::destroy_at(std::start_lifetime_as<T>(storage.data + static_cast<size_t>(idx) * sizeof(T)));
+        std::destroy_at(std::launder(reinterpret_cast<T *>(
+            storage.data + static_cast<size_t>(idx) * sizeof(T))));
 
         uint32_t line = idx / 512u;
         uint32_t sub  = idx % 512u;
@@ -525,27 +539,28 @@ struct Slab
     template <typename Fn>
     void for_each_allocated(this auto &&self, Fn &&fn)
     {
-        using Tr           = CacheLineMask::Tr;
-        auto *base         = std::start_lifetime_as<T>(self.storage.data);
-        const __m512i zero = Tr::set(0ULL);
+        using Tr = CacheLineMask::Tr;
+        const __m512i zero     = Tr::zero();
+        const __m512i last_pad = std::apply([](auto... x) noexcept { return Tr::set(x...); }, LAST_LINE_PAD);
+        const __m512i last_idx = Tr::set(TIER1_LINES - 1uz);
 
         for (size_t line = 0uz; line < TIER1_LINES; ++line)
         {
-            __m512i reg      = self.tier1[line].reg;
-            size_t line_base = line * 512uz;
+            auto is_last = Tr::cmpeq(Tr::set(line), last_idx);
+            __m512i pad = Tr::blend(is_last, zero, last_pad);
+            __m512i reg = _mm512_or_si512(self.tier1[line].reg, pad);
 
+            if (Tr::cmpne(reg, Tr::all_ones()) == 0)
+                continue;
+
+            size_t line_base = line * 512uz;
             for (size_t w = 0uz; w < 8uz; ++w)
             {
                 uint64_t taken_word = ~Tr::lane0(reg);
                 size_t word_base    = line_base + w * 64uz;
 
                 for (uint32_t bit : BitRange{taken_word})
-                {
-                    size_t idx = word_base + bit;
-                    if (idx >= SLOT_COUNT)
-                        return;
-                    std::forward<Fn>(fn)(base[idx]);
-                }
+                    std::forward<Fn>(fn)(std::forward<decltype(self)>(self)[static_cast<uint32_t>(word_base + bit)]);
 
                 reg = Tr::alignr_left1(reg, zero);
             }

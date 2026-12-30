@@ -12,6 +12,8 @@
 #include <unordered_set>
 #include "../hash_map.hpp"
 
+namespace test_hm
+{
 struct Key1
 {
     uint8_t id;
@@ -113,56 +115,6 @@ void verify_hash_group_exact(const char *label)
     }
 
     std::println("[PASS] {}", label);
-}
-
-void test_hash_group_simd()
-{
-    // --- 8-bit keys (LANES = 64): pow2 (1, 2) + Mersenne d = 2^2 - 1 (3) ---
-    verify_hash_group_exact<uint8_t,  64,  uint8_t{0xFF}>("hash_group_simd 8-bit d=1 (pow2)");
-    verify_hash_group_exact<uint8_t,  128, uint8_t{0xFF}>("hash_group_simd 8-bit d=2 (pow2)");
-    verify_hash_group_exact<uint8_t,  192, uint8_t{0xFF}>("hash_group_simd 8-bit d=3 (2^2-1)");
-
-    // --- 16-bit keys (LANES = 32): pow2 + (2^k - 1) + (2^k + 1) + max 16-bit d=2047 ---
-    verify_hash_group_exact<uint16_t, 32 * 3,    uint16_t{0xFFFF}>("hash_group_simd 16-bit d=3 (2^2-1)");
-    verify_hash_group_exact<uint16_t, 32 * 4,    uint16_t{0xFFFF}>("hash_group_simd 16-bit d=4 (pow2)");
-    verify_hash_group_exact<uint16_t, 32 * 5,    uint16_t{0xFFFF}>("hash_group_simd 16-bit d=5 (2^2+1)");
-    verify_hash_group_exact<uint16_t, 32 * 7,    uint16_t{0xFFFF}>("hash_group_simd 16-bit d=7 (2^3-1)");
-    verify_hash_group_exact<uint16_t, 32 * 9,    uint16_t{0xFFFF}>("hash_group_simd 16-bit d=9 (2^3+1)");
-    verify_hash_group_exact<uint16_t, 32 * 1023, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=1023 (2^10-1)");
-    verify_hash_group_exact<uint16_t, 32 * 1025, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=1025 (2^10+1)");
-    verify_hash_group_exact<uint16_t, 32 * 2047, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=2047 (max 2^11-1)");
-    verify_hash_group_exact<uint16_t, 32 * 1024, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=1024 (max pow2)");
-    verify_hash_group_exact<uint16_t, 32 * 2046, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=2046 (even L=11)");
-    verify_hash_group_exact<uint16_t, 32 * 2047, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=2047 (max 2^11-1)");
-
-    // --- 32-bit keys (LANES = 16): pow2 + (2^k - 1) + (2^k + 1) + large L ---
-    verify_hash_group_exact<uint32_t, 16 * 3,     ~0U>("hash_group_simd 32-bit d=3 (2^2-1)");
-    verify_hash_group_exact<uint32_t, 16 * 5,     ~0U>("hash_group_simd 32-bit d=5 (2^2+1)");
-    verify_hash_group_exact<uint32_t, 16 * 31,    ~0U>("hash_group_simd 32-bit d=31 (2^5-1)");
-    verify_hash_group_exact<uint32_t, 16 * 32,    ~0U>("hash_group_simd 32-bit d=32 (pow2)");
-    verify_hash_group_exact<uint32_t, 16 * 33,    ~0U>("hash_group_simd 32-bit d=33 (2^5+1)");
-    verify_hash_group_exact<uint32_t, 16 * 65535, ~0U>("hash_group_simd 32-bit d=65535 (2^16-1)");
-    verify_hash_group_exact<uint32_t, 16 * 65537, ~0U>("hash_group_simd 32-bit d=65537 (2^16+1)");
-
-    // --- 32-bit high divisors (NUM_GROUPS * 16 <= 2^32 - 1 -> d <= 2^28 - 1) ---
-    verify_hash_group_exact<uint32_t, 16u * ((1u << 27) - 1u), ~0U>("hash_group_simd 32-bit d=2^27-1");
-    verify_hash_group_exact<uint32_t, 16u * ((1u << 27) + 1u), ~0U>("hash_group_simd 32-bit d=2^27+1");
-    verify_hash_group_exact<uint32_t, 16u * ((1u << 28) - 1u), ~0U>("hash_group_simd 32-bit d=2^28-1 (max 32b)");
-
-    // --- 64-bit keys (LANES = 8): pow2 + (2^k - 1) + (2^k + 1) + large L ---
-    verify_hash_group_exact<uint64_t, 8 * 3,      ~0ULL>("hash_group_simd 64-bit d=3 (2^2-1)");
-    verify_hash_group_exact<uint64_t, 8 * 5,      ~0ULL>("hash_group_simd 64-bit d=5 (2^2+1)");
-    verify_hash_group_exact<uint64_t, 8 * 63,     ~0ULL>("hash_group_simd 64-bit d=63 (2^6-1)");
-    verify_hash_group_exact<uint64_t, 8 * 64,     ~0ULL>("hash_group_simd 64-bit d=64 (pow2)");
-    verify_hash_group_exact<uint64_t, 8 * 65,     ~0ULL>("hash_group_simd 64-bit d=65 (2^6+1)");
-    verify_hash_group_exact<uint64_t, 8 * 65535,  ~0ULL>("hash_group_simd 64-bit d=65535 (2^16-1)");
-    verify_hash_group_exact<uint64_t, 8 * 65537,  ~0ULL>("hash_group_simd 64-bit d=65537 (2^16+1)");
-
-    // --- 64-bit high divisors (NUM_GROUPS * 8 <= UINT32_MAX -> d <= 2^29 - 1) ---
-    verify_hash_group_exact<uint64_t, 8u * ((1u << 28) - 1u), ~0ULL>("hash_group_simd 64-bit d=2^28-1");
-    verify_hash_group_exact<uint64_t, 8u * ((1u << 28) + 1u), ~0ULL>("hash_group_simd 64-bit d=2^28+1");
-    verify_hash_group_exact<uint64_t, 8u * ((1u << 29) - 1u), ~0ULL>("hash_group_simd 64-bit d=2^29-1 (max uint32_t cap)");
-    verify_hash_group_exact<uint64_t, 8u * (1u << 28),        ~0ULL>("hash_group_simd 64-bit d=2^28 (pow2)");
 }
 
 template <IndexableKey KeyT, typename ValueT, uint32_t CAPACITY, auto EMPTY_KEY>
@@ -583,9 +535,63 @@ void run_map_suite(const char *label)
     verify_invariants();
     std::println("[PASS] {}", label);
 }
+}
+
+void test_hash_group_simd()
+{
+    using namespace test_hm;
+    
+    // --- 8-bit keys (LANES = 64): pow2 (1, 2) + Mersenne d = 2^2 - 1 (3) ---
+    verify_hash_group_exact<uint8_t,  64,  uint8_t{0xFF}>("hash_group_simd 8-bit d=1 (pow2)");
+    verify_hash_group_exact<uint8_t,  128, uint8_t{0xFF}>("hash_group_simd 8-bit d=2 (pow2)");
+    verify_hash_group_exact<uint8_t,  192, uint8_t{0xFF}>("hash_group_simd 8-bit d=3 (2^2-1)");
+
+    // --- 16-bit keys (LANES = 32): pow2 + (2^k - 1) + (2^k + 1) + max 16-bit d=2047 ---
+    verify_hash_group_exact<uint16_t, 32 * 3,    uint16_t{0xFFFF}>("hash_group_simd 16-bit d=3 (2^2-1)");
+    verify_hash_group_exact<uint16_t, 32 * 4,    uint16_t{0xFFFF}>("hash_group_simd 16-bit d=4 (pow2)");
+    verify_hash_group_exact<uint16_t, 32 * 5,    uint16_t{0xFFFF}>("hash_group_simd 16-bit d=5 (2^2+1)");
+    verify_hash_group_exact<uint16_t, 32 * 7,    uint16_t{0xFFFF}>("hash_group_simd 16-bit d=7 (2^3-1)");
+    verify_hash_group_exact<uint16_t, 32 * 9,    uint16_t{0xFFFF}>("hash_group_simd 16-bit d=9 (2^3+1)");
+    verify_hash_group_exact<uint16_t, 32 * 1023, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=1023 (2^10-1)");
+    verify_hash_group_exact<uint16_t, 32 * 1025, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=1025 (2^10+1)");
+    verify_hash_group_exact<uint16_t, 32 * 2047, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=2047 (max 2^11-1)");
+    verify_hash_group_exact<uint16_t, 32 * 1024, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=1024 (max pow2)");
+    verify_hash_group_exact<uint16_t, 32 * 2046, uint16_t{0xFFFF}>("hash_group_simd 16-bit d=2046 (even L=11)");
+
+    // --- 32-bit keys (LANES = 16): pow2 + (2^k - 1) + (2^k + 1) + large L ---
+    verify_hash_group_exact<uint32_t, 16 * 3,     ~0U>("hash_group_simd 32-bit d=3 (2^2-1)");
+    verify_hash_group_exact<uint32_t, 16 * 5,     ~0U>("hash_group_simd 32-bit d=5 (2^2+1)");
+    verify_hash_group_exact<uint32_t, 16 * 31,    ~0U>("hash_group_simd 32-bit d=31 (2^5-1)");
+    verify_hash_group_exact<uint32_t, 16 * 32,    ~0U>("hash_group_simd 32-bit d=32 (pow2)");
+    verify_hash_group_exact<uint32_t, 16 * 33,    ~0U>("hash_group_simd 32-bit d=33 (2^5+1)");
+    verify_hash_group_exact<uint32_t, 16 * 65535, ~0U>("hash_group_simd 32-bit d=65535 (2^16-1)");
+    verify_hash_group_exact<uint32_t, 16 * 65537, ~0U>("hash_group_simd 32-bit d=65537 (2^16+1)");
+
+    // --- 32-bit high divisors (NUM_GROUPS * 16 <= 2^32 - 1 -> d <= 2^28 - 1) ---
+    verify_hash_group_exact<uint32_t, 16u * ((1u << 27) - 1u), ~0U>("hash_group_simd 32-bit d=2^27-1");
+    verify_hash_group_exact<uint32_t, 16u * ((1u << 27) + 1u), ~0U>("hash_group_simd 32-bit d=2^27+1");
+    verify_hash_group_exact<uint32_t, 16u * ((1u << 28) - 1u), ~0U>("hash_group_simd 32-bit d=2^28-1 (max 32b)");
+
+    // --- 64-bit keys (LANES = 8): pow2 + (2^k - 1) + (2^k + 1) + large L ---
+    verify_hash_group_exact<uint64_t, 8 * 3,      ~0ULL>("hash_group_simd 64-bit d=3 (2^2-1)");
+    verify_hash_group_exact<uint64_t, 8 * 5,      ~0ULL>("hash_group_simd 64-bit d=5 (2^2+1)");
+    verify_hash_group_exact<uint64_t, 8 * 63,     ~0ULL>("hash_group_simd 64-bit d=63 (2^6-1)");
+    verify_hash_group_exact<uint64_t, 8 * 64,     ~0ULL>("hash_group_simd 64-bit d=64 (pow2)");
+    verify_hash_group_exact<uint64_t, 8 * 65,     ~0ULL>("hash_group_simd 64-bit d=65 (2^6+1)");
+    verify_hash_group_exact<uint64_t, 8 * 65535,  ~0ULL>("hash_group_simd 64-bit d=65535 (2^16-1)");
+    verify_hash_group_exact<uint64_t, 8 * 65537,  ~0ULL>("hash_group_simd 64-bit d=65537 (2^16+1)");
+
+    // --- 64-bit high divisors (NUM_GROUPS * 8 <= UINT32_MAX -> d <= 2^29 - 1) ---
+    verify_hash_group_exact<uint64_t, 8u * ((1u << 28) - 1u), ~0ULL>("hash_group_simd 64-bit d=2^28-1");
+    verify_hash_group_exact<uint64_t, 8u * ((1u << 28) + 1u), ~0ULL>("hash_group_simd 64-bit d=2^28+1");
+    verify_hash_group_exact<uint64_t, 8u * ((1u << 29) - 1u), ~0ULL>("hash_group_simd 64-bit d=2^29-1 (max uint32_t cap)");
+    verify_hash_group_exact<uint64_t, 8u * (1u << 28),        ~0ULL>("hash_group_simd 64-bit d=2^28 (pow2)");
+}
 
 void test_hash_map()
 {
+    using namespace test_hm;
+
     // Power-of-two capacities across 1B, 2B, 4B, 8B keys
     run_map_suite<uint8_t,  uint32_t, 64,  uint8_t{0xFF}>("HashMap uint8_t (1B, single-group cap 64)");
     run_map_suite<uint16_t, uint32_t, 128, uint16_t{0xFFFF}>("HashMap uint16_t (2B, pow2 cap 128)");

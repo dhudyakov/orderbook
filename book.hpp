@@ -63,30 +63,47 @@ public:
     void spill_tail()
     {
         [[assume(has_dense_top() && top.count() == TOP_CAPACITY)]];
-        __m512i last_reg = top.template column<0>().regs[P_REGS - 1];
-        PriceT worst_p = PTr::lane0(PTr::alignr_right1(last_reg, last_reg));
-        
-        auto same_mask = [=]
+        constexpr PriceT BUCKET_SPAN = TICK_SIZE << 6;
+        uint32_t last_idx = 63u - std::countl_zero(top.active_mask);
+        uint32_t reg_idx  = last_idx / PTr::LANES;
+        uint32_t lane_idx = last_idx % PTr::LANES;
+
+        typename PTr::MaskT valid_mask = static_cast<typename PTr::MaskT>(top.active_mask >> (reg_idx * PTr::LANES));
+        __m512i last_reg = top.template column<0>().regs[reg_idx];
+
+        __m512i vbids = [&]() noexcept -> __m512i
         {
-            PriceT bucket_id = worst_p / (TICK_SIZE << 6);
-            if constexpr (comp(0, 1))
+            if constexpr (std::has_single_bit(BUCKET_SPAN))
+                return PTr::srli(last_reg, std::countr_zero(BUCKET_SPAN));
+            else
             {
-                PriceT lo = bucket_id * (TICK_SIZE << 6);
-                return PTr::cmple(~typename PTr::MaskT{0}, PTr::set(lo), last_reg);
-            }
-            if constexpr (comp(1, 0))
-            {
-                PriceT hi = bucket_id * (TICK_SIZE << 6) + (63 * TICK_SIZE);
-                return PTr::cmple(~typename PTr::MaskT{0}, last_reg, PTr::set(hi));
+                using Ops64 = Avx512Ops<8>;
+                if constexpr (sizeof(PriceT) == 8)
+                {
+                    constexpr uint64_t MAGIC52 = ((1ULL << 52) + BUCKET_SPAN - 1) / BUCKET_SPAN;
+                    return Ops64::madd52hi(Ops64::zero(), last_reg, Ops64::set(MAGIC52));
+                }
+                if constexpr (sizeof(PriceT) == 4)
+                {
+                    constexpr uint32_t EXTRA = std::bit_width(BUCKET_SPAN) - 1u;
+                    constexpr uint64_t MAGIC = (1ULL << (32u + EXTRA)) / BUCKET_SPAN + 1;
+                    const __m512i vmagic = Ops64::set(MAGIC);
+                    __m512i qeven = Ops64::srli(_mm512_mul_epu32(last_reg, vmagic), 32u + EXTRA);
+                    __m512i qodd  = Ops64::srli(_mm512_mul_epu32(Ops64::srli(last_reg, 32), vmagic), EXTRA);
+                    return _mm512_mask_blend_epi32(0xAAAAu, qeven, qodd);
+                }
             }
         }();
 
-        uint32_t count = std::min<uint32_t>(std::popcount(same_mask), MAX_SPILL);
+        __m512i vtarget = PTr::permutexvar(PTr::set(lane_idx), vbids);
+        auto same_mask  = PTr::cmpeq(valid_mask, vbids, vtarget);
+
+        uint32_t count  = std::min<uint32_t>(std::popcount(same_mask), MAX_SPILL);
         [[assume(count > 0 && count <= MAX_SPILL)]];
         uint32_t offset = TOP_CAPACITY - count;
         [[assume(offset < TOP_CAPACITY)]];
 
-        spill.push_front(worst_p, top, offset, count);
+        spill.push_front(top.template get<0>(last_idx), top, offset, count);
         top.erase_mask(~_bzhi_u64(UINT64_MAX, offset));
         [[assume(has_dense_top())]];
     }
@@ -252,33 +269,54 @@ public:
     void sweep(PriceT limit_price, ConsumeLevelFn &&consume_level)
     {
         [[assume(has_dense_top())]];
+        if (empty()) [[unlikely]]
+            return;
 
-        while (!empty())
+        const uint32_t cnt = top.count();
+        uint32_t swept = 0;
+        bool stop = false;
+
+        while (swept < cnt)
         {
-            [[assume(has_dense_top())]];
-            PriceT best_p = best_price();
-            if (comp(limit_price, best_p)) 
+            PriceT best_p = top.template get<0>(swept);
+            if (comp(limit_price, best_p))
             {
+                stop = true;
                 break;
             }
-            
+
             std::pair<bool, bool> step{};
-            top.template update<1>(0, [=, &step, &consume_level](LevelData &data)
-            { 
-                step = std::forward<ConsumeLevelFn>(consume_level)(best_p, data); 
+            top.template update<1>(swept, [&](LevelData &data)
+            {
+                step = std::forward<ConsumeLevelFn>(consume_level)(best_p, data);
             });
 
             auto [level_empty, keep_sweeping] = step;
             if (level_empty)
-            {
-                top.remove(0);
-                maybe_refill();
-            }
+                ++swept;
             if (!keep_sweeping)
             {
+                stop = true;
                 break;
             }
         }
+
+        if (swept == 0)
+            return;
+
+        if (swept < cnt)
+        {
+            top.remove(0, swept);
+            maybe_refill();
+            return;
+        }
+
+        top.clear();
+        if (!stop)
+            spill.sweep(limit_price, std::forward<ConsumeLevelFn>(consume_level));
+
+        while (top.count() <= REFILL_THRESHOLD && !spill.empty())
+            spill.pop_front(top, top.count(), BATCH_LANES);
     }
 };
 

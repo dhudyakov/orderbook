@@ -1,21 +1,44 @@
 #pragma once
 
-#include <cassert>
-#include <map>
-#include <random>
-#include <iterator>
-#include <vector>
 #include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <format>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <meta>
 #include <print>
+#include <random>
+#include <string_view>
+#include <vector>
+
 #include "../book.hpp"
 
+namespace test_bk
+{
+
+struct QuoteData32
+{
+    uint32_t qty;
+    bool operator==(const QuoteData32 &) const = default;
+    static QuoteData32 make(uint32_t seed) noexcept { return {seed}; }
+};
+
+struct QuoteData64
+{
+    uint32_t qty;
+    uint32_t order_count;
+    bool operator==(const QuoteData64 &) const = default;
+    static QuoteData64 make(uint32_t seed) noexcept { return {seed, 1 + (seed % 9)}; }
+};
 
 template <typename PriceT, PriceT TICK_SIZE, typename LevelData, uint32_t TOP_CAP, typename Compare>
 void test_book_suite(const char *label)
 {
     using Pool = BucketPool<256, PriceT, LevelData>;
     using OrderBook = Book<Pool, TICK_SIZE, TOP_CAP, Compare>;
-
 
     Pool pool;
     OrderBook book(pool);
@@ -48,9 +71,7 @@ void test_book_suite(const char *label)
             PriceT got_p = book.get_top().template get<0>(i);
             LevelData got_d = book.get_top().template get<1>(i);
             if (got_p != it->first || got_d != it->second)
-            {
                 assert(false);
-            }
         }
 
         if (!book.get_spill().empty() && !book.get_top().is_empty())
@@ -72,12 +93,11 @@ void test_book_suite(const char *label)
             LevelData prev = existed ? ref[p] : LevelData{};
             book.insert_or_update(p, [&](LevelData &cur) noexcept
             {
-                if (existed) {
+                if (existed)
                     assert(cur == prev);
-                } else {
+                else
                     assert(cur == LevelData{});
-                }
-                cur = d; 
+                cur = d;
             });
             ref[p] = d;
         }
@@ -116,7 +136,7 @@ void test_book_suite(const char *label)
         verify_book();
 
         PriceT new_p = IS_ASK ? static_cast<PriceT>(ref.begin()->first - TICK_SIZE)
-                            : static_cast<PriceT>(ref.begin()->first + TICK_SIZE);
+                              : static_cast<PriceT>(ref.begin()->first + TICK_SIZE);
 
         LevelData new_d = make_data(99999);
         book.insert_at(0, new_p, new_d);
@@ -141,11 +161,11 @@ void test_book_suite(const char *label)
         verify_book();
     }
 
-    // 4. Boundary churn: fill TopOfBook, push down via repeated best-price inserts, then sweep best-price removes
+    // 4. Boundary churn: fill TopOfBook, push down via repeated best-price inserts, then remove best-price
     for (uint32_t i = 0; i < TOP_CAP + 30; ++i)
     {
         PriceT p = IS_ASK ? static_cast<PriceT>((100 - i) * (TICK_SIZE << 6))
-                        : static_cast<PriceT>((20 + i) * (TICK_SIZE << 6));
+                          : static_cast<PriceT>((20 + i) * (TICK_SIZE << 6));
 
         LevelData d = make_data(70000 + i);
         book.insert(p, d);
@@ -166,7 +186,7 @@ void test_book_suite(const char *label)
     {
         PriceT bucket_start = 16 * (TICK_SIZE << 6);
         PriceT p = IS_ASK ? static_cast<PriceT>(bucket_start + (TOP_CAP + 20 - 1 - i) * TICK_SIZE)
-                                         : static_cast<PriceT>(bucket_start + i * TICK_SIZE);
+                          : static_cast<PriceT>(bucket_start + i * TICK_SIZE);
 
         LevelData d = make_data(80000 + i);
         book.insert_or_update(p, [&](LevelData &cur) noexcept { cur = d; });
@@ -181,6 +201,123 @@ void test_book_suite(const char *label)
         verify_book();
     }
     assert(book.empty());
+
+    // 6. sweep(): empty book, tight limit_price, partial top-only sweep, deep top+spill sweep, and clear()
+    {
+        constexpr uint32_t REAL_TOP_CAP = [: find_member(^^OrderBook, "TOP_CAPACITY") :];
+        constexpr uint32_t TOTAL_LEVELS = REAL_TOP_CAP + 40;
+
+        // 6a. Empty book sweep is a no-op
+        book.sweep(static_cast<PriceT>(1000 * TICK_SIZE), [](PriceT, LevelData &) -> std::pair<bool, bool>
+        {
+            assert(false && "sweep must not invoke callback on empty book");
+            return {false, false};
+        });
+
+        // Populate TOP_CAPACITY + 40 levels so both top and spill are active
+        for (uint32_t i = 0; i < TOTAL_LEVELS; ++i)
+        {
+            PriceT p = IS_ASK ? static_cast<PriceT>((100 + i * 3) * TICK_SIZE)
+                              : static_cast<PriceT>((100 + (TOTAL_LEVELS - 1 - i) * 3) * TICK_SIZE);
+            LevelData d = make_data(90000 + i);
+            book.insert(p, d);
+            ref[p] = d;
+        }
+        verify_book();
+        assert(!book.get_spill().empty());
+        assert(book.is_top(ref.begin()->first));
+        assert(!book.is_top(book.get_spill().best_price()));
+
+        // 6b. Tight limit_price better than best_price stops immediately
+        PriceT tight_limit = IS_ASK ? static_cast<PriceT>(ref.begin()->first - TICK_SIZE)
+                                    : static_cast<PriceT>(ref.begin()->first + TICK_SIZE);
+        book.sweep(tight_limit, [](PriceT, LevelData &) -> std::pair<bool, bool>
+        {
+            assert(false && "sweep must stop when comp(limit_price, best_p)");
+            return {false, false};
+        });
+        verify_book();
+
+        PriceT wide_limit = IS_ASK ? std::numeric_limits<PriceT>::max() : PriceT{0};
+
+        // 6c. Partial top-only sweep (swept < top.count(), stops at 4th level inside top)
+        {
+            uint32_t visited = 0;
+            book.sweep(wide_limit, [&](PriceT p, LevelData &cur) -> std::pair<bool, bool>
+            {
+                auto it = ref.begin();
+                assert(it != ref.end());
+                assert(p == it->first);
+                assert(cur == it->second);
+
+                ++visited;
+                if (visited <= 3)
+                {
+                    ref.erase(it);
+                    return {true, true};
+                }
+
+                LevelData partial = make_data(111111);
+                cur = partial;
+                it->second = partial;
+                return {false, false};
+            });
+            assert(visited == 4);
+            verify_book();
+        }
+
+        // 6d. Deep sweep consuming ALL remaining top levels + 15 spill levels, partially consuming the 16th spill level
+        {
+            const uint32_t target_full = book.get_top().count() + 15;
+            uint32_t visited = 0;
+
+            book.sweep(wide_limit, [&](PriceT p, LevelData &cur) -> std::pair<bool, bool>
+            {
+                auto it = ref.begin();
+                assert(it != ref.end());
+                assert(p == it->first);
+                assert(cur == it->second);
+
+                ++visited;
+                if (visited <= target_full)
+                {
+                    ref.erase(it);
+                    return {true, true};
+                }
+
+                LevelData partial = make_data(123456);
+                cur = partial;
+                it->second = partial;
+                return {false, false};
+            });
+
+            assert(visited == target_full + 1);
+            verify_book();
+        }
+
+        // 6e. Sweep all remaining levels up to worst price in ref
+        PriceT worst_p = ref.rbegin()->first;
+        book.sweep(worst_p, [&](PriceT p, LevelData &cur) -> std::pair<bool, bool>
+        {
+            auto it = ref.begin();
+            assert(it != ref.end());
+            assert(p == it->first);
+            assert(cur == it->second);
+            ref.erase(it);
+            return {true, true};
+        });
+
+        assert(ref.empty());
+        assert(book.empty());
+        assert(pool.empty());
+
+        // 6f. clear() resets both top and spill cleanly
+        for (uint32_t i = 0; i < REAL_TOP_CAP + 10; ++i)
+            book.insert(static_cast<PriceT>((200 + i * 5) * TICK_SIZE), make_data(5000 + i));
+        assert(!book.empty() && !book.get_spill().empty());
+        book.clear();
+        assert(book.empty() && book.get_spill().empty() && pool.empty());
+    }
 
     std::println("[PASS] {}", label);
 }
@@ -216,33 +353,36 @@ void run_book_ticks(std::string_view base_label)
     }
 }
 
-void test_book()
+} // namespace test_bk
+
+inline void test_book()
 {
-    // template for (constexpr uint32_t M : std::array{1U, 7U, 15U, 24U, 32U})
-    // {
-    //     auto label = std::format("Book<uint32_t, QuoteData64, min_levels={}, std::less<>>", M);
-    //     test_book_suite<uint32_t, 1U, QuoteData64, M, std::less<>>(label.c_str());
-    // }
+    using namespace test_bk;
 
-    // template for (constexpr auto comp_r : std::array{^^std::less<>, ^^std::greater<>})
-    // {
-    //     template for (constexpr auto price_r : std::array{^^uint64_t, ^^uint32_t})
-    //     {
-    //         template for (constexpr auto data_r : std::array{^^QuoteData64, ^^QuoteData32})
-    //         {
-    //             using PriceT    = typename [: price_r :];
-    //             using LevelData = typename [: data_r :];
-    //             using Compare   = typename [: comp_r :];
+    template for (constexpr uint32_t M : std::array{1U, 7U, 15U, 24U, 32U})
+    {
+        auto label = std::format("Book<uint32_t, QuoteData64, min_levels={}, std::less<>>", M);
+        test_book_suite<uint32_t, 1U, QuoteData64, M, std::less<>>(label.c_str());
+    }
 
-    //             auto label = std::format(
-    //                 "Book<{}, {}, 16, {}>",
-    //                 std::meta::display_string_of(price_r),
-    //                 std::meta::display_string_of(data_r),
-    //                 std::meta::display_string_of(comp_r));
+    template for (constexpr auto comp_r : std::array{^^std::less<>, ^^std::greater<>})
+    {
+        template for (constexpr auto price_r : std::array{^^uint64_t, ^^uint32_t})
+        {
+            template for (constexpr auto data_r : std::array{^^QuoteData64, ^^QuoteData32})
+            {
+                using PriceT    = typename [: price_r :];
+                using LevelData = typename [: data_r :];
+                using Compare   = typename [: comp_r :];
 
-    //             run_book_ticks<PriceT, LevelData, 16, Compare>(label);
-    //         }
-    //     }
-    // }
+                auto label = std::format(
+                    "Book<{}, {}, 16, {}>",
+                    std::meta::display_string_of(price_r),
+                    std::meta::display_string_of(data_r),
+                    std::meta::display_string_of(comp_r));
 
+                run_book_ticks<PriceT, LevelData, 16, Compare>(label);
+            }
+        }
+    }
 }
